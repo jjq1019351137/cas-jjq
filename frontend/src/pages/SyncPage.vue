@@ -2,6 +2,7 @@
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   AlertDialog,
@@ -13,7 +14,7 @@ import {
   AlertDialogAction,
   AlertDialogCancel,
 } from '@/components/ui/alert-dialog'
-import { Plus, FileCheck, Download, Upload } from 'lucide-vue-next'
+import { Plus, FileCheck, Download, Upload, Search } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useDeleteSyncTaskMutation, useUpdateSyncTaskMutation, useCancelSyncExecutionMutation } from '@/hooks/mutations/sync'
@@ -36,6 +37,7 @@ const editingTask = ref<SyncTaskItem | null>(null)
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importBusy = ref(false)
 const exportBusy = ref(false)
+const searchQuery = ref('')
 
 // Stream log dialog state
 const streamLogVisible = ref(false)
@@ -115,6 +117,30 @@ onUnmounted(() => {
 const selectedTask = computed(() =>
   tasks.value?.find((t) => t.id === selectedTaskId.value) ?? null,
 )
+
+const filteredTasks = computed(() => {
+  const list = tasks.value ?? []
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return list
+  return list.filter((t) => {
+    const hay = [
+      t.name,
+      t.mode,
+      t.source?.type,
+      t.source?.path,
+      t.source?.account_name,
+      t.source?.drive_type,
+      t.target?.type,
+      t.target?.path,
+      t.target?.account_name,
+      t.target?.drive_type,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(q)
+  })
+})
 
 const taskCount = computed(() => tasks.value?.length ?? 0)
 const runningCount = computed(() => (tasks.value ?? []).filter((t) => t.is_running || runningTaskIds.value.has(t.id)).length)
@@ -365,6 +391,21 @@ function execStatusClass(status: string): string {
       </div>
     </div>
 
+    <!-- Search -->
+    <div v-if="tasks?.length" class="glass-panel flex flex-wrap items-center gap-2 px-4 py-3">
+      <div class="relative min-w-[11rem] flex-1 sm:max-w-xs">
+        <Search class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+        <Input
+          v-model="searchQuery"
+          placeholder="搜索同步任务..."
+          class="h-9 rounded-full border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-10"
+        />
+      </div>
+      <span v-if="searchQuery.trim()" class="text-xs text-[hsl(var(--muted-foreground))]">
+        匹配 {{ filteredTasks.length }} / {{ taskCount }}
+      </span>
+    </div>
+
     <!-- Loading -->
     <div v-if="isLoading" class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
       <Skeleton v-for="i in 4" :key="i" class="h-[180px] rounded-lg" />
@@ -386,10 +427,17 @@ function execStatusClass(status: string): string {
       </Button>
     </div>
 
+    <div
+      v-else-if="filteredTasks.length === 0"
+      class="glass-card py-12 text-center text-sm text-[hsl(var(--muted-foreground))]"
+    >
+      未找到匹配「{{ searchQuery.trim() }}」的同步任务
+    </div>
+
     <!-- Task Grid -->
     <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
       <SyncTaskCard
-        v-for="task in tasks"
+        v-for="task in filteredTasks"
         :key="task.id"
         :task="task"
         :selected="selectedTaskId === task.id"

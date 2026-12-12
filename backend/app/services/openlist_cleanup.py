@@ -1,4 +1,4 @@
-"""OpenList 网盘目录定时清理：递归删除指定目录下的 .mp4 / .zip / .mkv 文件。"""
+"""OpenList 网盘目录定时清理：递归删除指定目录下的 .mp4 / .zip / .mkv / .iso / .ios 文件。"""
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,7 @@ from app.services.openlist_client_factory import get_openlist_client
 
 logger = logging.getLogger(__name__)
 
-CLEANUP_EXTS = {".mp4", ".zip", ".mkv"}
+CLEANUP_EXTS = {".mp4", ".zip", ".mkv", ".iso", ".ios"}
 _MAX_DIRS = 5000
 _MAX_PAGES_PER_DIR = 100
 
@@ -52,7 +52,7 @@ def _list_dir_entries(client: Any, dir_path: str) -> tuple[list[dict[str, Any]],
 
 
 def cleanup_openlist_media_files(db: Session, *, dir_path: str) -> dict[str, Any]:
-    """递归遍历 OpenList 目录，删除所有后缀为 .mp4/.zip/.mkv 的文件。"""
+    """递归遍历 OpenList 目录，删除所有后缀为 .mp4/.zip/.mkv/.iso/.ios 的文件。"""
     target = _norm_openlist_path(dir_path)
     result: dict[str, Any] = {
         "path": target,

@@ -63,6 +63,7 @@ _VIDEO_EXTS = {
     ".wmv",
     ".xvid",
     ".iso",
+    ".ios",  # 分享侧别名
     ".cas",
     ".zip",
 }
@@ -728,7 +729,8 @@ class DramaTaskExecutor:
             return
         share_items = self._fetch_share_items(pwd_id=pwd_id, stoken=stoken, pdir_fid=share_dir_fid)
         dest_dir_map = self._list_dest_dir_map(dest_dir_fid)
-        dest_file_names = self._list_dest_names(dest_dir_fid, ignore_extension)
+        # 文件去重始终按去后缀剧名（含 .iso/.zip/.ios 等）
+        dest_file_names = self._list_dest_names(dest_dir_fid, True)
 
         for raw in natsorted(share_items, key=lambda x: _get_name(x)):
             name = _get_name(raw)
@@ -798,7 +800,7 @@ class DramaTaskExecutor:
             if file_pattern and not file_pattern.search(name):
                 self._line(f"跳过: 未命中过滤规则 {share_dir_name}/{name}")
                 continue
-            if _normalize_name(name, ignore_extension) in dest_file_names:
+            if _normalize_name(name, True) in dest_file_names:
                 continue
             if not _has_file_extension(name):
                 self._line(f"跳过: 无扩展名文件 {name}")
@@ -951,7 +953,10 @@ class DramaTaskExecutor:
             if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 continue
-            if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
+            # 追剧去重始终按去后缀剧名（.mp4/.mkv/.zip/.iso/.ios 等视为同一集）
+            if (not _is_dir(raw)) and mr.is_exists(file_name_re, dest_filename_list, True):
+                continue
+            if _is_dir(raw) and mr.is_exists(file_name_re, dest_filename_list, ignore_extension):
                 continue
             candidates.append(
                 {
@@ -971,12 +976,13 @@ class DramaTaskExecutor:
             except Exception:
                 return None
 
+        # 多链接/多后缀：同 stem 只保留体积/时间最优的一份
         best: dict[str, tuple[tuple[float, float], int]] = {}
         for idx, f in enumerate(candidates):
             target = str(f.get("file_name_re") or "")
             if not target:
                 continue
-            key = os.path.splitext(target)[0] if ignore_extension else target
+            key = os.path.splitext(target)[0].strip().lower() or target.strip().lower()
             sz = _to_size(f.get("size"))
             ts = _to_ts(f.get("updated_at"))
             score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
@@ -984,6 +990,9 @@ class DramaTaskExecutor:
             if prev is None or score > prev[0] or (score == prev[0] and idx > prev[1]):
                 best[key] = (score, idx)
         keep_idx = set(v[1] for v in best.values())
+        dropped = len(candidates) - len(keep_idx)
+        if dropped > 0:
+            self._line(f"同名不同后缀去重: 跳过 {dropped} 个重复剧集文件")
         candidates = [f for idx, f in enumerate(candidates) if idx in keep_idx]
 
         if re.search(r"\{I+\}", replace or ""):

@@ -227,6 +227,91 @@ def _conflict_path(rel: str, ts: str) -> str:
     return f"{base}(conflict-{ts}){ext}"
 
 
+# .iso/.ios 视为视频别名，同步到目标后统一成 .mp4
+_ALIAS_VIDEO_EXTS = {".iso", ".ios"}
+_ARCHIVE_EXTS_SKIP_IF_MEDIA = {".zip", ".iso", ".ios"}
+_MEDIA_EXTS_FOR_ARCHIVE_SKIP = {
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
+    ".wmv",
+    ".flv",
+    ".webm",
+    ".m4v",
+    ".ts",
+    ".m2ts",
+    ".mpg",
+    ".mpeg",
+    ".rmvb",
+    ".rm",
+    ".cas",
+    ".mp3",
+    ".flac",
+    ".m4a",
+}
+
+
+def _rel_parent(rel: str) -> str:
+    return posixpath.dirname(_norm_rel(rel))
+
+
+def _rel_stem(rel: str) -> str:
+    name = posixpath.basename(_norm_rel(rel))
+    return posixpath.splitext(name)[0].strip().lower()
+
+
+def _normalize_alias_video_ext(ext: str) -> str:
+    e = str(ext or "").lower()
+    if not e.startswith("."):
+        e = f".{e}" if e else ""
+    if e in _ALIAS_VIDEO_EXTS:
+        return ".mp4"
+    return e or ""
+
+
+def _alias_media_rel(rel: str) -> str:
+    """源为 .iso/.ios 时，目标相对路径改为同名 .mp4。"""
+    rel = _norm_rel(rel)
+    parent = posixpath.dirname(rel)
+    name = posixpath.basename(rel)
+    stem, ext = posixpath.splitext(name)
+    new_ext = _normalize_alias_video_ext(ext)
+    if new_ext == ext.lower() or not stem:
+        return rel
+    new_name = f"{stem}{new_ext}"
+    return _norm_rel(posixpath.join(parent, new_name) if parent else new_name)
+
+
+def _should_skip_archive_when_media_exists(src_rel: str, target_map: dict[str, FileMeta]) -> bool:
+    """源为 .zip/.iso/.ios 且目标同目录已有同 stem 媒体时跳过。"""
+    name = posixpath.basename(_norm_rel(src_rel))
+    ext = posixpath.splitext(name)[1].lower()
+    if ext not in _ARCHIVE_EXTS_SKIP_IF_MEDIA:
+        return False
+    stem = _rel_stem(src_rel)
+    if not stem:
+        return False
+    parent = _rel_parent(src_rel)
+    # 目标已有同名 .mp4（别名改写后的路径）也视为已存在
+    alias_rel = _alias_media_rel(src_rel)
+    if alias_rel != _norm_rel(src_rel):
+        t = target_map.get(alias_rel)
+        if t is not None and not t.is_dir:
+            return True
+    for trel, tmeta in target_map.items():
+        if tmeta.is_dir:
+            continue
+        if _rel_parent(trel) != parent:
+            continue
+        if _rel_stem(trel) != stem:
+            continue
+        t_ext = posixpath.splitext(posixpath.basename(trel))[1].lower()
+        if t_ext in _MEDIA_EXTS_FOR_ARCHIVE_SKIP or t_ext == ".mp4":
+            return True
+    return False
+
+
 class SyncExecutor:
     def __init__(self, db: Session | None):
         self.db = db
@@ -1156,7 +1241,39 @@ class SyncExecutor:
         for rel, meta in source_map.items():
             if meta.is_dir:
                 continue
-            tmeta = target_map.get(rel)
+            # zip/iso：目标已有同名媒体则跳过；iso/ios 目标路径改写为 .mp4
+            dst_rel = _alias_media_rel(rel)
+            if _should_skip_archive_when_media_exists(rel, target_map):
+                # 已有 mp4 时仍清理目标残留的 .iso/.ios
+                if str(rel).lower().endswith((".iso", ".ios")):
+                    actions.append(
+                        {
+                            "kind": "alias_rename",
+                            "dst": target,
+                            "src_rel": rel,
+                            "dst_rel": dst_rel,
+                        }
+                    )
+                continue
+            tmeta = target_map.get(dst_rel)
+            # 目标已有同名 .iso 但还没有 .mp4：优先本地改后缀，避免重复下载
+            tmeta_iso = target_map.get(rel)
+            if (
+                (tmeta is None or tmeta.is_dir)
+                and tmeta_iso is not None
+                and not tmeta_iso.is_dir
+                and str(rel).lower().endswith((".iso", ".ios"))
+                and dst_rel != rel
+            ):
+                actions.append(
+                    {
+                        "kind": "alias_rename",
+                        "dst": target,
+                        "src_rel": rel,
+                        "dst_rel": dst_rel,
+                    }
+                )
+                continue
             if tmeta is None or tmeta.is_dir:
                 actions.append(
                     {
@@ -1164,12 +1281,21 @@ class SyncExecutor:
                         "src": source,
                         "dst": target,
                         "src_rel": rel,
-                        "dst_rel": rel,
+                        "dst_rel": dst_rel,
                         "dst_exists": False,
                     }
                 )
                 continue
             if not strategy.overwrite:
+                if str(rel).lower().endswith((".iso", ".ios")):
+                    actions.append(
+                        {
+                            "kind": "alias_rename",
+                            "dst": target,
+                            "src_rel": rel,
+                            "dst_rel": dst_rel,
+                        }
+                    )
                 continue
             if not _same_meta(meta, tmeta):
                 actions.append(
@@ -1178,15 +1304,22 @@ class SyncExecutor:
                         "src": source,
                         "dst": target,
                         "src_rel": rel,
-                        "dst_rel": rel,
+                        "dst_rel": dst_rel,
                         "dst_exists": True,
                     }
                 )
         if strategy.one_way_delete_extras:
+            # 源侧 iso 对应目标 mp4 时，不要把目标 mp4 当成多余删除
+            source_covered: set[str] = set()
+            for srel in source_map.keys():
+                if source_map[srel].is_dir:
+                    continue
+                source_covered.add(_norm_rel(srel))
+                source_covered.add(_alias_media_rel(srel))
             for rel, meta in target_map.items():
                 if meta.is_dir:
                     continue
-                if rel not in source_map:
+                if _norm_rel(rel) not in source_covered:
                     actions.append({"kind": "delete", "dst": target, "dst_rel": rel})
         return actions
 
@@ -1340,7 +1473,8 @@ class SyncExecutor:
 
         copy_actions = [a for a in actions if a.get("kind") == "copy"]
         delete_actions = [a for a in actions if a.get("kind") == "delete"]
-        other_actions = [a for a in actions if a.get("kind") not in {"copy", "delete"}]
+        alias_rename_actions = [a for a in actions if a.get("kind") == "alias_rename"]
+        other_actions = [a for a in actions if a.get("kind") not in {"copy", "delete", "alias_rename"}]
 
         finished: set[str] = set()
 
@@ -1502,6 +1636,28 @@ class SyncExecutor:
                     display_path=display_path,
                     cancel_checker=cancel_checker,
                 )
+
+        # 4) .iso/.ios → .mp4（含本次复制 + 历史残留改名）
+        alias_targets = [
+            a
+            for a in copy_actions
+            if isinstance(a.get("dst"), Endpoint)
+            and (
+                str(a.get("src_rel") or "").lower().endswith((".iso", ".ios"))
+                or str(a.get("dst_rel") or "").lower().endswith((".iso", ".ios"))
+            )
+        ]
+        alias_targets.extend(alias_rename_actions)
+        if alias_targets:
+            log.set_stage("rename_alias_ext")
+            log.section("规范化 .iso/.ios → .mp4")
+            self._rename_alias_video_exts(
+                alias_targets,
+                strategy=strategy,
+                log=log,
+                push_event=_append_event,
+                display_path=display_path,
+            )
 
         on_persist(True)
 
@@ -2266,6 +2422,107 @@ class SyncExecutor:
                 pass
         return "success"
 
+    def _rename_alias_video_exts(
+        self,
+        alias_actions: list[dict[str, Any]],
+        *,
+        strategy: Strategy,
+        log: ExecutionLog,
+        push_event: Callable[..., dict[str, Any]],
+        display_path: Callable[[Endpoint, str], str],
+    ) -> None:
+        """把目标侧 .iso/.ios 规范成 .mp4，并清理改名后的残留。"""
+        seen: set[tuple[str, str, str]] = set()
+        for a in alias_actions:
+            dst = a.get("dst")
+            if not isinstance(dst, Endpoint):
+                continue
+            src_rel = _norm_rel(str(a.get("src_rel") or ""))
+            dst_rel = _norm_rel(str(a.get("dst_rel") or ""))
+            cand_rels: list[str] = []
+            for rel in (src_rel, dst_rel):
+                if rel and rel.lower().endswith((".iso", ".ios")):
+                    cand_rels.append(rel)
+            if dst_rel.lower().endswith(".mp4") and src_rel.lower().endswith((".iso", ".ios")):
+                cand_rels.append(src_rel)
+            for iso_rel in cand_rels:
+                mp4_rel = _alias_media_rel(iso_rel)
+                if mp4_rel == iso_rel:
+                    continue
+                key = (dst.type, dst.path, iso_rel)
+                if key in seen:
+                    continue
+                seen.add(key)
+                path_show = display_path(dst, iso_rel)
+                try:
+                    if dst.type == "local":
+                        self._rename_local_alias_ext(dst, iso_rel, mp4_rel, strategy=strategy, log=log)
+                    elif dst.type == "openlist":
+                        self._rename_openlist_alias_ext(dst, iso_rel, mp4_rel, strategy=strategy, log=log)
+                    else:
+                        log.line(f"alias rename skip unsupported dst: {dst.type} {path_show}")
+                        continue
+                    push_event("rename", "success", display_path(dst, mp4_rel), message=f"{iso_rel} -> {mp4_rel}")
+                except Exception as e:
+                    msg = str(e)
+                    log.line(f"[fail] alias rename {path_show}: {msg}")
+                    push_event("rename", "failed", path_show, message=msg)
+
+    def _rename_local_alias_ext(
+        self,
+        dst: Endpoint,
+        iso_rel: str,
+        mp4_rel: str,
+        *,
+        strategy: Strategy,
+        log: ExecutionLog,
+    ) -> None:
+        root = _local_sync_root()
+        base = _resolve_local_path(root, dst.path)
+        iso_path = _resolve_local_path(base, iso_rel)
+        mp4_path = _resolve_local_path(base, mp4_rel)
+        if not iso_path.exists() or not iso_path.is_file():
+            if mp4_path.exists():
+                log.line(f"alias ok exists: {mp4_rel}")
+            return
+        if mp4_path.exists():
+            if mp4_path.resolve() != iso_path.resolve():
+                # 已有 mp4：删除残留 iso
+                iso_path.unlink()
+                log.line(f"alias removed leftover: {iso_rel}")
+            return
+        mp4_path.parent.mkdir(parents=True, exist_ok=True)
+        iso_path.rename(mp4_path)
+        log.line(f"alias rename: {iso_rel} -> {mp4_rel}")
+
+    def _rename_openlist_alias_ext(
+        self,
+        dst: Endpoint,
+        iso_rel: str,
+        mp4_rel: str,
+        *,
+        strategy: Strategy,
+        log: ExecutionLog,
+    ) -> None:
+        client = self._get_openlist_client()
+        abs_iso = _join_openlist(dst.path, iso_rel)
+        abs_mp4 = _join_openlist(dst.path, mp4_rel)
+        dir_path = posixpath.dirname(abs_iso) or "/"
+        iso_name = posixpath.basename(abs_iso)
+        mp4_name = posixpath.basename(abs_mp4)
+        names = self._list_openlist_names(client, dir_path)
+        name_set = {str(n) for n in names}
+        if iso_name not in name_set:
+            if mp4_name in name_set:
+                log.line(f"alias ok exists: {mp4_rel}")
+            return
+        if mp4_name in name_set:
+            client.fs_remove(dir_path, [iso_name])
+            log.line(f"alias removed leftover: {iso_rel}")
+            return
+        client.fs_rename(abs_iso, mp4_name)
+        log.line(f"alias rename: {iso_rel} -> {mp4_rel}")
+
     def _unzip_synced_zips(
         self,
         zip_actions: list[dict[str, Any]],
@@ -2328,7 +2585,8 @@ class SyncExecutor:
                 log.line(f"unzip: {zip_path.name} 内无文件")
             elif len(extracted_files) == 1:
                 src_file = extracted_files[0]
-                target_name = f"{stem}{src_file.suffix}"
+                out_ext = _normalize_alias_video_ext(src_file.suffix) or src_file.suffix
+                target_name = f"{stem}{out_ext}"
                 target_path = parent / target_name
                 if target_path.exists() and not strategy.overwrite:
                     log.line(f"unzip skip exists: {target_name}")
@@ -2339,8 +2597,13 @@ class SyncExecutor:
                     log.line(f"unzip rename: {src_file.name} -> {target_name}")
             else:
                 for idx, src_file in enumerate(extracted_files, start=1):
-                    # 多文件：{zip前缀}_{原名}
-                    target_name = f"{stem}_{src_file.name}"
+                    # 多文件：{zip前缀}_{原名}；.iso/.ios 统一成 .mp4
+                    base_name = src_file.name
+                    stem2, ext2 = os.path.splitext(base_name)
+                    out_ext = _normalize_alias_video_ext(ext2) or ext2
+                    if out_ext.lower() != ext2.lower():
+                        base_name = f"{stem2}{out_ext}"
+                    target_name = f"{stem}_{base_name}"
                     target_path = parent / target_name
                     if target_path.exists() and not strategy.overwrite:
                         log.line(f"unzip skip exists: {target_name}")

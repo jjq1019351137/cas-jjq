@@ -649,7 +649,7 @@ def run_drive_account_probe() -> None:
 
 
 def run_openlist_media_cleanup() -> None:
-    """定时清理 OpenList 指定目录下的 .mp4/.zip/.mkv。"""
+    """定时清理 OpenList 指定目录下的 .mp4/.zip/.mkv/.iso/.ios。"""
     from app.services.openlist_cleanup import cleanup_openlist_media_files
 
     with SessionLocal() as db:

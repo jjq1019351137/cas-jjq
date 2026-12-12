@@ -504,7 +504,7 @@ async function handleImportFile(ev: Event) {
               <div>
                 <div class="text-sm font-medium text-[hsl(var(--foreground))]">OpenList 目录定时清理</div>
                 <p class="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
-                  按 crontab 定时递归删除所选网盘目录及其所有子目录下的 .mp4 / .zip / .mkv（依赖已配置的 OpenList）。
+                  按 crontab 定时递归删除所选网盘目录及其所有子目录下的 .mp4 / .zip / .mkv / .iso / .ios（依赖已配置的 OpenList）。
                 </p>
               </div>
               <label class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]">

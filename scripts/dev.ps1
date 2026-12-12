@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  一键启动前后端本地调试环境（各开一个控制台窗口）。
+  一键启动前后端本地调试环境（各开一个控制台窗口），并探测服务是否就绪。
 
 .PARAMETER BackendOnly
   只启动后端
@@ -11,12 +11,16 @@
 
 .PARAMETER SameWindow
   在当前窗口前台串行等待（不新开窗口；适合只看一侧日志时）
+
+.PARAMETER SkipCheck
+  启动后不探测健康状态
 #>
 [CmdletBinding()]
 param(
   [switch]$BackendOnly,
   [switch]$FrontendOnly,
-  [switch]$SameWindow
+  [switch]$SameWindow,
+  [switch]$SkipCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +30,8 @@ $FrontendDir = Join-Path $Root "frontend"
 $VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 $BackendPort = 8000
 $FrontendPort = 5173
+$BackendHealthUrl = "http://127.0.0.1:$BackendPort/api/health"
+$FrontendUrl = "http://127.0.0.1:$FrontendPort/"
 
 $userLocal = Join-Path $env:USERPROFILE ".local"
 $userLocalBin = Join-Path $env:USERPROFILE ".local\bin"
@@ -35,8 +41,16 @@ function Write-Step([string]$Message) {
   Write-Host "[dev] $Message" -ForegroundColor Cyan
 }
 
+function Write-Ok([string]$Message) {
+  Write-Host "[dev] $Message" -ForegroundColor Green
+}
+
 function Write-Fail([string]$Message) {
   Write-Host "[dev] $Message" -ForegroundColor Red
+}
+
+function Write-Warn([string]$Message) {
+  Write-Host "[dev] $Message" -ForegroundColor Yellow
 }
 
 function Test-PortInUse([int]$Port) {
@@ -123,23 +137,52 @@ pause
   Start-Process powershell -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cmd) | Out-Null
 }
 
+function Test-HttpOk([string]$Url, [int]$TimeoutSec = 3) {
+  try {
+    $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec
+    return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 500)
+  } catch {
+    return $false
+  }
+}
+
+function Wait-Service([string]$Name, [string]$Url, [int]$Retries = 40, [int]$DelayMs = 750) {
+  Write-Step "探测 $Name ..."
+  for ($i = 1; $i -le $Retries; $i++) {
+    if (Test-HttpOk $Url) {
+      Write-Ok "$Name 正常  $Url"
+      return $true
+    }
+    Start-Sleep -Milliseconds $DelayMs
+  }
+  Write-Fail "$Name 未就绪  $Url"
+  return $false
+}
+
 # ---- main ----
 Ensure-BackendEnv
 
-if (-not $FrontendOnly) {
+$startBackend = -not $FrontendOnly
+$startFrontend = -not $BackendOnly
+$backendAlready = $false
+$frontendAlready = $false
+
+if ($startBackend) {
   if (Test-PortInUse $BackendPort) {
-    Write-Fail "端口 $BackendPort 已被占用。"
-    exit 1
+    Write-Warn "端口 $BackendPort 已被占用，跳过启动后端（将直接探测）"
+    $backendAlready = $true
+  } else {
+    Ensure-BackendReady
   }
-  Ensure-BackendReady
 }
 
-if (-not $BackendOnly) {
+if ($startFrontend) {
   if (Test-PortInUse $FrontendPort) {
-    Write-Fail "端口 $FrontendPort 已被占用。"
-    exit 1
+    Write-Warn "端口 $FrontendPort 已被占用，跳过启动前端（将直接探测）"
+    $frontendAlready = $true
+  } else {
+    Ensure-FrontendReady
   }
-  Ensure-FrontendReady
 }
 
 if ($SameWindow) {
@@ -157,12 +200,12 @@ if ($SameWindow) {
   exit 1
 }
 
-if (-not $FrontendOnly) {
+if ($startBackend -and -not $backendAlready) {
   Write-Step "启动后端窗口 :$BackendPort"
   Start-BackendWindow
 }
 
-if (-not $BackendOnly) {
+if ($startFrontend -and -not $frontendAlready) {
   Write-Step "启动前端窗口 :$FrontendPort"
   Start-FrontendWindow
 }
@@ -170,12 +213,38 @@ if (-not $BackendOnly) {
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Green
 Write-Host "  调试环境已在新窗口启动" -ForegroundColor Green
-if (-not $FrontendOnly) {
+if ($startBackend) {
   Write-Host "  后端 API : http://127.0.0.1:$BackendPort/docs"
+  Write-Host "  健康检查 : $BackendHealthUrl"
 }
-if (-not $BackendOnly) {
-  Write-Host "  前端页面 : http://127.0.0.1:$FrontendPort"
+if ($startFrontend) {
+  Write-Host "  前端页面 : $FrontendUrl"
   Write-Host "  /api 已由 Vite 代理到后端"
 }
 Write-Host "  关闭对应窗口即可停止该服务"
 Write-Host "========================================" -ForegroundColor Green
+
+if ($SkipCheck) {
+  exit 0
+}
+
+Write-Host ""
+$ok = $true
+if ($startBackend) {
+  if (-not (Wait-Service "后端" $BackendHealthUrl)) { $ok = $false }
+}
+if ($startFrontend) {
+  if (-not (Wait-Service "前端" $FrontendUrl)) { $ok = $false }
+}
+
+Write-Host ""
+if ($ok) {
+  Write-Ok "验证通过：前后端服务正常"
+  if ($startFrontend) {
+    Write-Host "  打开页面: $FrontendUrl" -ForegroundColor Green
+  }
+  exit 0
+}
+
+Write-Fail "验证失败：请查看对应控制台窗口日志"
+exit 1
