@@ -245,6 +245,7 @@ class DramaPlanItem:
     fid_token: str | None
     origin_name: str
     target_name: str
+    size: int | None = None
 
 
 class DramaTaskExecutor:
@@ -256,7 +257,8 @@ class DramaTaskExecutor:
         self.changed_relative_dirs: set[str] = set()
         self.saved_history_entries: list[dict[str, str | None]] = []
         self._subdir_sync_failures = 0
-        self.history_name_set = self._build_history_name_set(self._load_transfer_history())
+        history_entries = self._load_transfer_history()
+        self.history_name_set, self.history_size_by_key = self._build_history_indexes(history_entries)
 
     def _set_stage(self, stage: str | None) -> None:
         if self.log:
@@ -310,6 +312,12 @@ class DramaTaskExecutor:
             target_name = str(item.get("target_name") or "").strip() or None
             saved_fid = str(item.get("saved_fid") or "").strip() or None
             saved_at = str(item.get("saved_at") or "").strip() or None
+            size_raw = item.get("size")
+            size: int | None
+            try:
+                size = int(size_raw) if size_raw is not None and str(size_raw).strip() != "" else None
+            except Exception:
+                size = None
             if not origin_name and not target_name:
                 continue
             result.append(
@@ -318,26 +326,49 @@ class DramaTaskExecutor:
                     "target_name": target_name,
                     "saved_fid": saved_fid,
                     "saved_at": saved_at,
+                    "size": size,
                 }
             )
         return result
 
     def _history_name_key(self, name: str | None) -> str:
+        """历史去重键：始终忽略后缀（遮天S1E156.mp4/.mkv/.zip 视为同一集）。"""
         text = str(name or "").strip()
         if not text:
             return ""
-        return _normalize_name(text, bool(self.task_data.get("ignore_extension")))
+        return _normalize_name(text, True)
 
-    def _build_history_name_set(self, entries: list[dict[str, str | None]]) -> set[str]:
+    def _build_history_indexes(
+        self, entries: list[dict[str, str | None]]
+    ) -> tuple[set[str], dict[str, int]]:
         names: set[str] = set()
+        sizes: dict[str, int] = {}
         for item in entries:
+            entry_size = None
+            try:
+                raw_size = item.get("size")  # type: ignore[attr-defined]
+                if raw_size is not None and str(raw_size).strip() != "":
+                    entry_size = int(raw_size)  # type: ignore[arg-type]
+            except Exception:
+                entry_size = None
             for key in ("origin_name", "target_name"):
                 normalized = self._history_name_key(item.get(key))
-                if normalized:
-                    names.add(normalized)
-        return names
+                if not normalized:
+                    continue
+                names.add(normalized)
+                if entry_size is not None:
+                    prev = sizes.get(normalized)
+                    if prev is None or entry_size > prev:
+                        sizes[normalized] = entry_size
+        return names, sizes
 
-    def _is_history_transferred(self, *, origin_name: str, target_name: str) -> bool:
+    def _is_history_transferred(
+        self,
+        *,
+        origin_name: str,
+        target_name: str,
+        size: int | None = None,
+    ) -> bool:
         if not bool(self.task_data.get("skip_transferred_history_enabled")):
             return False
         candidates = {
@@ -347,7 +378,20 @@ class DramaTaskExecutor:
         candidates.discard("")
         if not candidates:
             return False
-        return any(item in self.history_name_set for item in candidates)
+        matched = [item for item in candidates if item in self.history_name_set]
+        if not matched:
+            return False
+        # 同剧集已转存时：若当前候选体积明确更大，则不跳过（多链接择优更大文件）
+        if size is not None:
+            try:
+                size_i = int(size)
+            except Exception:
+                size_i = None
+            if size_i is not None:
+                known = [self.history_size_by_key[k] for k in matched if k in self.history_size_by_key]
+                if known and size_i > max(known):
+                    return False
+        return True
 
     def _remember_saved_history(self, *, saved_fids: list[str], plan: list[DramaPlanItem]) -> None:
         if not saved_fids or not plan:
@@ -361,17 +405,28 @@ class DramaTaskExecutor:
             target_name = str(item.target_name or "").strip() or None
             if not origin_name and not target_name:
                 continue
+            size = item.size
+            try:
+                size = int(size) if size is not None else None
+            except Exception:
+                size = None
             entry = {
                 "origin_name": origin_name,
                 "target_name": target_name,
                 "saved_fid": saved_fid,
                 "saved_at": saved_at,
+                "size": size,
             }
             self.saved_history_entries.append(entry)
             for value in (origin_name, target_name):
                 normalized = self._history_name_key(value)
-                if normalized:
-                    self.history_name_set.add(normalized)
+                if not normalized:
+                    continue
+                self.history_name_set.add(normalized)
+                if size is not None:
+                    prev = self.history_size_by_key.get(normalized)
+                    if prev is None or size > prev:
+                        self.history_size_by_key[normalized] = size
 
     def _retry(
         self,
@@ -502,12 +557,19 @@ class DramaTaskExecutor:
                 continue
             if not token:
                 raise RuntimeError("分享列表缺少 fid_token，无法转存")
+            item_size = None
+            try:
+                if raw.get("size") is not None and str(raw.get("size")).strip() != "":
+                    item_size = int(raw.get("size"))
+            except Exception:
+                item_size = None
             plan.append(
                 DramaPlanItem(
                     fid=fid,
                     fid_token=str(token),
                     origin_name=str(name),
                     target_name=str(name),
+                    size=item_size,
                 )
             )
         if not plan:
@@ -805,7 +867,13 @@ class DramaTaskExecutor:
             if not _has_file_extension(name):
                 self._line(f"跳过: 无扩展名文件 {name}")
                 continue
-            if self._is_history_transferred(origin_name=name, target_name=name):
+            cand_size = None
+            try:
+                if raw.get("size") is not None and str(raw.get("size")).strip() != "":
+                    cand_size = int(raw.get("size"))
+            except Exception:
+                cand_size = None
+            if self._is_history_transferred(origin_name=name, target_name=name, size=cand_size):
                 self._line(f"跳过: 历史已转存 origin={name} target={name}")
                 continue
             self._mark_changed_dir(dest_relative_path)
@@ -950,7 +1018,17 @@ class DramaTaskExecutor:
                     file_key = episode_key_from_renamed_name(file_name_re)
                     if is_before_start_episode(file_key, start_episode_key):
                         continue
-            if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
+            cand_size = None
+            try:
+                if raw.get("size") is not None and str(raw.get("size")).strip() != "":
+                    cand_size = int(raw.get("size"))
+            except Exception:
+                cand_size = None
+            if self._is_history_transferred(
+                origin_name=origin_name,
+                target_name=file_name_re,
+                size=cand_size,
+            ):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 continue
             # 追剧去重始终按去后缀剧名（.mp4/.mkv/.zip/.iso/.ios 等视为同一集）
@@ -965,7 +1043,7 @@ class DramaTaskExecutor:
                     "file_name": origin_name,
                     "file_name_re": file_name_re,
                     "updated_at": updated_at,
-                    "size": raw.get("size"),
+                    "size": cand_size if cand_size is not None else raw.get("size"),
                     "dir": False,
                 }
             )
@@ -1002,12 +1080,19 @@ class DramaTaskExecutor:
 
         plan: list[DramaPlanItem] = []
         for f in candidates:
+            plan_size = None
+            try:
+                if f.get("size") is not None and str(f.get("size")).strip() != "":
+                    plan_size = int(f.get("size"))
+            except Exception:
+                plan_size = None
             plan.append(
                 DramaPlanItem(
                     fid=str(f["fid"]),
                     fid_token=(str(f.get("fid_token")) if f.get("fid_token") is not None else None),
                     origin_name=str(f["file_name"]),
                     target_name=str(f["file_name_re"]),
+                    size=plan_size,
                 )
             )
         return plan

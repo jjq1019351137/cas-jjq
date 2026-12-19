@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -50,62 +50,14 @@ const streamLogTaskId = ref<number | null>(null)
 const deleteDialogOpen = ref(false)
 const taskToDelete = ref<SyncTaskItem | null>(null)
 
-// Track running tasks — 必须整体替换 Set，保证 Vue 响应式更新底色
-const runningTaskIds = ref<Set<number>>(new Set())
+// 页面常驻轮询：追剧联动触发同步时也能及时标绿（仅看后端 is_running）
 let runningPollTimer: ReturnType<typeof setInterval> | null = null
 
-function setRunningIds(next: Set<number>) {
-  runningTaskIds.value = next
-}
-
-function markRunning(id: number) {
-  const next = new Set(runningTaskIds.value)
-  next.add(id)
-  setRunningIds(next)
-}
-
-function unmarkRunning(id: number) {
-  if (!runningTaskIds.value.has(id)) return
-  const next = new Set(runningTaskIds.value)
-  next.delete(id)
-  setRunningIds(next)
-}
-
-function clearRunning() {
-  setRunningIds(new Set())
-}
-
-function syncRunningFromTasks() {
-  const taskList = tasks.value
-  if (!taskList) return
-  const next = new Set<number>()
-  for (const t of taskList) {
-    if (t.is_running) next.add(t.id)
-  }
-  setRunningIds(next)
-}
-
-watch(
-  () => tasks.value,
-  () => syncRunningFromTasks(),
-  { immediate: true },
-)
-
-watch(
-  runningTaskIds,
-  (ids) => {
-    const hasRunning = ids.size > 0 || (tasks.value || []).some((t) => t.is_running)
-    if (hasRunning && !runningPollTimer) {
-      runningPollTimer = setInterval(() => {
-        refetchTasks()
-      }, 2500)
-    } else if (!hasRunning && runningPollTimer) {
-      clearInterval(runningPollTimer)
-      runningPollTimer = null
-    }
-  },
-  { deep: true },
-)
+onMounted(() => {
+  runningPollTimer = setInterval(() => {
+    void refetchTasks()
+  }, 2500)
+})
 
 onUnmounted(() => {
   if (runningPollTimer) {
@@ -143,7 +95,7 @@ const filteredTasks = computed(() => {
 })
 
 const taskCount = computed(() => tasks.value?.length ?? 0)
-const runningCount = computed(() => (tasks.value ?? []).filter((t) => t.is_running || runningTaskIds.value.has(t.id)).length)
+const runningCount = computed(() => (tasks.value ?? []).filter((t) => Boolean(t.is_running)).length)
 const enabledCount = computed(() => (tasks.value ?? []).filter((t) => t.enabled).length)
 
 // Executions for selected task
@@ -164,7 +116,7 @@ function handleRun(task: SyncTaskItem) {
   streamLogMethod.value = 'POST'
   streamLogTaskId.value = task.id
   streamLogVisible.value = true
-  markRunning(task.id)
+  void refetchTasks()
 }
 
 function handleViewLog(task: SyncTaskItem) {
@@ -185,8 +137,7 @@ function handleStop(task: SyncTaskItem) {
         {
           onSuccess: () => {
             toast.success('已请求停止')
-            unmarkRunning(task.id)
-            refetchTasks()
+            void refetchTasks()
           },
           onError: (err: any) => {
             toast.error('停止失败', { description: extractErrorMessage(err, '停止失败') })
@@ -195,8 +146,7 @@ function handleStop(task: SyncTaskItem) {
       )
     } else {
       toast.info('当前无运行中的执行')
-      unmarkRunning(task.id)
-      refetchTasks()
+      void refetchTasks()
     }
   })
 }
@@ -244,21 +194,16 @@ function handleSheetClose() {
 }
 
 function handleStreamLogDone() {
-  const finishedId = streamLogTaskId.value
-  if (finishedId != null) unmarkRunning(finishedId)
-  else clearRunning()
   streamLogVisible.value = false
   streamLogTaskId.value = null
-  refetchTasks().then(() => syncRunningFromTasks())
+  void refetchTasks()
 }
 
 function handleStreamLogVisible(visible: boolean) {
   streamLogVisible.value = visible
   if (!visible) {
-    const finishedId = streamLogTaskId.value
-    if (finishedId != null) unmarkRunning(finishedId)
     streamLogTaskId.value = null
-    refetchTasks().then(() => syncRunningFromTasks())
+    void refetchTasks()
   }
 }
 
@@ -441,7 +386,7 @@ function execStatusClass(status: string): string {
         :key="task.id"
         :task="task"
         :selected="selectedTaskId === task.id"
-        :running="task.is_running || runningTaskIds.has(task.id)"
+        :running="Boolean(task.is_running)"
         @select="handleSelect"
         @run="handleRun"
         @stop="handleStop"

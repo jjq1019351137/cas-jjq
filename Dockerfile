@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt \
     && find /usr/local -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
 COPY backend/ /app/backend/
 
-# ---------- runtime (nginx + uvicorn；已去掉 dl302) ----------
+# ---------- runtime (nginx + uvicorn + watchdog) ----------
 FROM python:3.13-alpine
 ARG BUILD_SHA
 ARG BUILD_TAG
@@ -31,50 +31,23 @@ ENV BUILD_SHA=$BUILD_SHA \
 
 WORKDIR /app
 
-RUN apk add --no-cache nginx supervisor tzdata ca-certificates libffi openssl \
+RUN apk add --no-cache nginx supervisor tzdata ca-certificates libffi openssl wget \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
-    && mkdir -p /run/nginx /var/log/supervisor /app/backend/data
+    && mkdir -p /run/nginx /var/log/supervisor /var/log/nginx /app/backend/data
 
 COPY --from=backend-builder /usr/local /usr/local
 COPY --from=backend-builder /app/backend /app/backend
 COPY --from=frontend-builder /fe/dist /usr/share/nginx/html
-COPY default /etc/nginx/http.d/default.conf
-
-RUN printf '%s\n' \
-    '[unix_http_server]' \
-    'file=/run/supervisor.sock' \
-    'chmod=0700' \
-    '' \
-    '[rpcinterface:supervisor]' \
-    'supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface' \
-    '' \
-    '[supervisord]' \
-    'nodaemon=true' \
-    '' \
-    '[program:uvicorn]' \
-    'directory=/app/backend' \
-    'command=python -m uvicorn app.main:app --host 0.0.0.0 --port 8000' \
-    'autostart=true' \
-    'autorestart=true' \
-    'stdout_logfile=/dev/fd/1' \
-    'stdout_logfile_maxbytes=0' \
-    'stderr_logfile=/dev/fd/2' \
-    'stderr_logfile_maxbytes=0' \
-    '' \
-    '[program:nginx]' \
-    'command=/usr/sbin/nginx -g "daemon off;"' \
-    'autostart=true' \
-    'autorestart=true' \
-    'stdout_logfile=/dev/fd/1' \
-    'stdout_logfile_maxbytes=0' \
-    'stderr_logfile=/dev/fd/2' \
-    'stderr_logfile_maxbytes=0' \
-    '' \
-    '[supervisorctl]' \
-    'serverurl=unix:///run/supervisor.sock' \
-    > /etc/supervisord.conf
+# Alpine nginx 默认 include /etc/nginx/http.d/*.conf；完整 http{} 配置覆盖主配置
+COPY default /etc/nginx/nginx.conf
+COPY docker/supervisord.conf /etc/supervisord.conf
+COPY docker/watchdog.sh /app/docker/watchdog.sh
+RUN chmod +x /app/docker/watchdog.sh
 
 ENV TZ="Asia/Shanghai"
 
 EXPOSE 5115
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:5115/healthz && wget -q -O /dev/null http://127.0.0.1:8000/api/health || exit 1
+
 CMD ["/usr/bin/supervisord","-c","/etc/supervisord.conf"]

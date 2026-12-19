@@ -53,8 +53,9 @@ _CAS_VIDEO_EXTS = {
     ".wmv",
     ".xvid",
     ".iso",
+    ".ios",
     ".cas",
-    ".zip"
+    ".zip",
 }
 
 

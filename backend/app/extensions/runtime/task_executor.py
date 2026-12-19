@@ -387,8 +387,13 @@ class TaskExecutor:
                 if item not in changed_dirs:
                     changed_dirs.append(item)
             raw_entries = getattr(tree, "_transferred_history_entries", None)
-            if isinstance(raw_entries, list):
+            if isinstance(raw_entries, list) and raw_entries:
                 history_entries.extend(raw_entries)
+                # 写回 task_data，供下一条分享链接按「去后缀剧名」跳过/择优更大体积
+                existing_hist = task_data.get("transferred_history")
+                merged_hist = list(existing_hist) if isinstance(existing_hist, list) else []
+                merged_hist.extend(raw_entries)
+                task_data["transferred_history"] = merged_hist
             if total > 1:
                 log.line(f"OK: 本链接新增 {count} 个文件")
                 summaries.append(f"【链接 {index}/{total}】{url}\n{str(tree)}")

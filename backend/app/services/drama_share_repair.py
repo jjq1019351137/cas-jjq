@@ -23,8 +23,10 @@ from app.services.resource_search import fetch_task_suggestions
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import (
     STATUS_INVALID,
+    append_backup_share_urls,
     load_share_links,
     mark_link_status,
+    purge_invalid_share_links,
     replace_active_link,
 )
 from app.services.title_match import DEFAULT_MATCH_THRESHOLD, extract_progress, title_match_score, title_matches_names
@@ -33,6 +35,9 @@ from app.services.tmdb_cache import get_tmdb_detail_cached
 
 
 logger = logging.getLogger(__name__)
+
+# 自动修复时：主链 + 备选合计约 5 条
+_REPAIR_KEEP_CANDIDATES = 5
 
 
 def _debug_enabled() -> bool:
@@ -301,10 +306,20 @@ def repair_banned_drama_tasks(
             backup_item, backup_changed = _try_activate_backup_link(db, task, debug=debug)
             if backup_changed:
                 db_changed = True
+            need_more_backups = False
             if backup_item is not None:
+                purge_invalid_share_links(db, task)
                 repaired.append(backup_item)
-                continue
-            if str(drive_type) == "115":
+                alive = [x for x in load_share_links(task) if x["status"] != STATUS_INVALID]
+                if len(alive) > 1:
+                    continue
+                # 仅剩单链：继续搜索，但只追加备选，不再替换主链
+                need_more_backups = True
+                logger.info(
+                    "[repair] task_id=%s 仅剩单链，继续搜索补充备选",
+                    task_id,
+                )
+            if str(drive_type) == "115" and not need_more_backups:
                 update_result = resolve_drama_shareurl_update(db, task, respect_toggle=False)
                 if bool(update_result.get("db_changed")):
                     db_changed = True
@@ -497,8 +512,7 @@ def repair_banned_drama_tasks(
                 " | ".join(fail_messages),
             )
 
-            best = None
-            best_key = None
+            ranked: list[tuple[tuple[int, int, int, int], Any]] = []
             for row in batch_out.items or []:
                 if not bool(getattr(row, "ok", False)):
                     continue
@@ -521,32 +535,83 @@ def repair_banned_drama_tasks(
                     int(episode or 0),
                     int(size or 0),
                 )
-                if best_key is None or key > best_key:
-                    best_key = key
-                    best = row
+                ranked.append((key, row))
 
-            if best is None or best_key is None:
+            if not ranked:
                 if debug:
                     logger.debug(f"[repair] task_id={task_id} no_best_match")
                 logger.info("[repair] skip task_id=%s name=%s reason=no_best_match", task_id, taskname)
                 continue
 
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            keep = ranked[:_REPAIR_KEEP_CANDIDATES]
+            best_key, best = keep[0]
             latest = best.latest_video
             new_shareurl = _rewrite_shareurl_with_fid(str(best.shareurl or ""), str(getattr(best, "resolved_pdir_fid", None) or ""))
             if debug:
                 logger.debug(f"[repair] task_id={task_id} picked best_key={best_key} new_shareurl={new_shareurl}")
+
+            added_backups: list[str] = []
+            if need_more_backups:
+                # 主链已由备用切换成功：整批可用候选都追加为备选
+                backup_urls = []
+                for _key, row in ranked:
+                    raw_url = str(getattr(row, "shareurl", "") or "").strip()
+                    rewritten = _rewrite_shareurl_with_fid(raw_url, str(getattr(row, "resolved_pdir_fid", None) or ""))
+                    backup_urls.append(rewritten or raw_url)
+                added_backups = append_backup_share_urls(db, task, backup_urls, source="repair")
+                removed_invalid = purge_invalid_share_links(db, task)
+                db_changed = True
+                logger.info(
+                    "[repair] backups_only task_id=%s name=%s backups_added=%s invalid_removed=%s",
+                    task_id,
+                    taskname,
+                    len(added_backups),
+                    removed_invalid,
+                )
+                # 已在 repaired 中记过 backup_item，这里只补数量信息
+                if repaired and int(repaired[-1].get("task_id") or 0) == task_id:
+                    repaired[-1]["backups_added"] = len(added_backups)
+                continue
+
             ban_reason = str(getattr(task, "shareurl_ban", "") or "").strip()
             replace_active_link(
                 db,
                 task,
                 new_shareurl,
                 replace_url=str(best.shareurl or "").strip() if str(best.shareurl or "").strip() != new_shareurl else None,
-                mark_old_invalid=True,
+                mark_old_invalid=True,  # 失效旧主链直接删除，不保留
                 old_reason=ban_reason or "分享链接失效",
                 source="repair",
             )
+            # 额外可用候选追加为备用链接（合计约 5 条）
+            backup_urls = []
+            for _key, row in keep[1:]:
+                raw_url = str(getattr(row, "shareurl", "") or "").strip()
+                rewritten = _rewrite_shareurl_with_fid(raw_url, str(getattr(row, "resolved_pdir_fid", None) or ""))
+                backup_urls.append(rewritten or raw_url)
+            added_backups = append_backup_share_urls(db, task, backup_urls, source="repair")
+            removed_invalid = purge_invalid_share_links(db, task)
+            # 修复后若仍只有单链，继续用剩余可用预览结果补足备选
+            link_count = len([x for x in load_share_links(task) if x["status"] != STATUS_INVALID])
+            if link_count <= 1:
+                extra_urls: list[str] = []
+                for _key, row in ranked[len(keep) :]:
+                    raw_url = str(getattr(row, "shareurl", "") or "").strip()
+                    rewritten = _rewrite_shareurl_with_fid(raw_url, str(getattr(row, "resolved_pdir_fid", None) or ""))
+                    extra_urls.append(rewritten or raw_url)
+                more = append_backup_share_urls(db, task, extra_urls, source="repair")
+                added_backups = list(dict.fromkeys([*added_backups, *more]))
             db_changed = True
-            logger.info("[repair] repaired task_id=%s name=%s old=%s new=%s", task_id, taskname, old_shareurl, new_shareurl)
+            logger.info(
+                "[repair] repaired task_id=%s name=%s old=%s new=%s backups_added=%s invalid_removed=%s",
+                task_id,
+                taskname,
+                old_shareurl,
+                new_shareurl,
+                len(added_backups),
+                removed_invalid,
+            )
 
             repaired.append(
                 {
@@ -558,6 +623,7 @@ def repair_banned_drama_tasks(
                     "season": _latest_get(latest, "season"),
                     "episode": _latest_get(latest, "episode"),
                     "size": _latest_get(latest, "size"),
+                    "backups_added": len(added_backups),
                 }
             )
         except Exception as e:

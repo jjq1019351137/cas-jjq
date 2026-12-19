@@ -159,17 +159,30 @@ def set_share_links_from_urls(db: Session, task: Task, urls: list[str], *, sourc
 
 
 def mark_link_status(db: Session, task_id: int, url: str, *, status: str, reason: str | None = None) -> bool:
-    """独立更新单条链接状态 + last_checked_at（不存在则忽略）。"""
+    """独立更新单条链接状态 + last_checked_at（不存在则忽略）。
+
+    非活跃链接标为 invalid 时直接从列表删除（失效链接自动清理）；
+    活跃链接仍保留并标记，供后续自动修复换链。
+    """
     task = db.get(Task, int(task_id))
     if task is None:
         return False
     url = str(url or "").strip()
     links = load_share_links(task)
+    active = str(getattr(task, "shareurl", "") or "").strip()
+    status_norm = status if status in _VALID_STATUSES else STATUS_UNKNOWN
     changed = False
+    if status_norm == STATUS_INVALID and url and url != active:
+        new_links = [x for x in links if x["url"] != url]
+        if len(new_links) != len(links):
+            task.shareurl_list_json = json.dumps(new_links, ensure_ascii=False)
+            db.flush()
+            return True
+        return False
     for link in links:
         if link["url"] != url:
             continue
-        link["status"] = status if status in _VALID_STATUSES else STATUS_UNKNOWN
+        link["status"] = status_norm
         link["reason"] = str(reason or "").strip() or None
         link["last_checked_at"] = _now_iso()
         changed = True
@@ -179,6 +192,50 @@ def mark_link_status(db: Session, task_id: int, url: str, *, status: str, reason
     task.shareurl_list_json = json.dumps(links, ensure_ascii=False)
     db.flush()
     return True
+
+
+def purge_invalid_share_links(db: Session, task: Task) -> int:
+    """删除任务中所有已标失效的非活跃链接，返回删除条数。"""
+    active = str(getattr(task, "shareurl", "") or "").strip()
+    links = load_share_links(task)
+    kept = [x for x in links if not (x["status"] == STATUS_INVALID and x["url"] != active)]
+    removed = len(links) - len(kept)
+    if removed <= 0:
+        return 0
+    task.shareurl_list_json = json.dumps(kept, ensure_ascii=False)
+    db.flush()
+    return removed
+
+
+def append_backup_share_urls(
+    db: Session,
+    task: Task,
+    urls: list[str],
+    *,
+    source: str = "repair",
+    max_total: int = MAX_SHARE_LINKS,
+) -> list[str]:
+    """向任务追加备用链接（跳过已存在/异盘），返回实际新增的 url。"""
+    active = str(getattr(task, "shareurl", "") or "").strip()
+    active_dt = AdapterRegistry.detect_drive_type(active) if active else None
+    links = load_share_links(task)
+    seen = {x["url"] for x in links}
+    added: list[str] = []
+    for raw in urls or []:
+        url = str(raw or "").strip()
+        if not url or url in seen:
+            continue
+        if active_dt is not None and AdapterRegistry.detect_drive_type(url) != active_dt:
+            continue
+        links.append(new_link(url, source=source, status=STATUS_OK))
+        seen.add(url)
+        added.append(url)
+        if len(links) >= max_total:
+            break
+    if not added:
+        return []
+    save_share_links(db, task, links)
+    return added
 
 
 def promote_link(db: Session, task_id: int, url: str) -> bool:
@@ -256,7 +313,13 @@ def replace_active_link(
     old_urls = [x["url"] for x in load_share_links(task) if x["url"] not in drop]
     others = [u for u in old_urls if u not in (new_url, old_active) and _same_drive(u)]
     urls = [new_url] + others
-    keep_old_active = bool(old_active) and old_active != new_url and _same_drive(old_active)
+    # 失效主链默认直接丢弃（不再保留为 invalid）；仅当 mark_old_invalid=False 时保留为备用
+    keep_old_active = (
+        bool(old_active)
+        and old_active != new_url
+        and _same_drive(old_active)
+        and not mark_old_invalid
+    )
     if keep_old_active:
         urls.append(old_active)
     links = set_share_links_from_urls(db, task, urls, source=source)
@@ -272,10 +335,8 @@ def replace_active_link(
             link["status"] = STATUS_OK
             link["reason"] = None
             link["last_checked_at"] = now
-        elif mark_old_invalid and keep_old_active and link["url"] == old_active:
-            link["status"] = STATUS_INVALID
-            link["reason"] = str(old_reason or "").strip() or "已被自动修复替换"
-            link["last_checked_at"] = now
+    # 顺带清掉历史 invalid 残留
+    links = [x for x in links if x["status"] != STATUS_INVALID or x["url"] == new_url]
     task.shareurl_list_json = json.dumps(links, ensure_ascii=False)
     task.shareurl_ban = None
     db.flush()

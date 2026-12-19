@@ -158,10 +158,10 @@ const resourceSearchOrigin = ref<'main' | 'backup' | `replace:${number}`>('main'
 
 const RESOURCE_ACTIONS_MAIN: ResourceSearchAction[] = [
   { key: 'replace_main', label: '替换主链接', min: 1, max: 1 },
-  { key: 'append_backup', label: '追加为备用链接', min: 1 },
+  { key: 'append_backup', label: '追加为备用链接（最多5条）', min: 1, max: 5 },
 ]
 const RESOURCE_ACTIONS_BACKUP: ResourceSearchAction[] = [
-  { key: 'append_backup', label: '追加为备用链接', min: 1 },
+  { key: 'append_backup', label: '追加为备用链接（最多5条）', min: 1, max: 5 },
 ]
 const RESOURCE_ACTIONS_REPLACE: ResourceSearchAction[] = [
   { key: 'replace_one', label: '替换此链接', min: 1, max: 1 },
@@ -338,7 +338,14 @@ watch(
       // Load addition from task
       initAdditionFromTask(task.addition)
       initShareLinksFromTask(task.shareurls, task.shareurl || '')
-      nextTick(() => { isInitializing.value = false })
+      nextTick(() => {
+        isInitializing.value = false
+        // 仅有一条分享链接时，自动打开搜索以便补充备选（约 5 条）
+        const onlyOneLink = Boolean(String(task.shareurl || '').trim()) && backupLinks.value.length === 0
+        if (onlyOneLink) {
+          openResourceSearchForBackup('backup')
+        }
+      })
     } else {
       resetForm()
       if (preset) {
