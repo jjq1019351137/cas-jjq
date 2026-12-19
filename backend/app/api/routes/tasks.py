@@ -1485,6 +1485,67 @@ def post_repair_banned_tasks(db: Session = Depends(get_db)) -> RepairBannedTasks
     return RepairBannedTasksOut(**(result or {}))
 
 
+@router.get("/transferred-history", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_transferred_history(db: Session = Depends(get_db)):
+    from app.services.transferred_history import list_transferred_history
+
+    return {"items": list_transferred_history(db)}
+
+
+@router.post("/transferred-history/delete", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_delete_transferred_history(
+    request: Request,
+    payload: dict,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """删除转存历史。payload: {task_id, indexes?: number[], clear_all?: bool} 或 {items: [...]}"""
+    from app.services.transferred_history import delete_transferred_history_entries
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    results = []
+    if isinstance(items, list) and items:
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            tid = int(row.get("task_id") or 0)
+            if tid <= 0:
+                continue
+            results.append(
+                delete_transferred_history_entries(
+                    db,
+                    task_id=tid,
+                    indexes=[int(x) for x in (row.get("indexes") or [])],
+                    clear_all=bool(row.get("clear_all")),
+                )
+            )
+    else:
+        tid = int((payload or {}).get("task_id") or 0)
+        if tid <= 0:
+            raise bad_request("TASK_ID_REQUIRED", "缺少 task_id")
+        results.append(
+            delete_transferred_history_entries(
+                db,
+                task_id=tid,
+                indexes=[int(x) for x in ((payload or {}).get("indexes") or [])],
+                clear_all=bool((payload or {}).get("clear_all")),
+            )
+        )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="task.transferred_history.delete",
+        target_type="task",
+        target_id=str(results[0]["task_id"]) if results else None,
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+        detail=f"deleted={sum(int(x.get('deleted') or 0) for x in results)}",
+    )
+    db.commit()
+    return {"items": results}
+
+
 @router.post('/{task_id:int}/shareurls/check', response_model=TaskShareUrlsCheckOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_check_task_shareurls(
     request: Request,

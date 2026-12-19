@@ -34,6 +34,7 @@ from app.services.task_share_links import (
     load_share_links,
     mark_link_status,
     pick_run_link_candidates,
+    purge_invalid_share_links,
 )
 
 
@@ -407,6 +408,19 @@ class TaskExecutor:
         setattr(task, "_runtime_invalid_links", newly_invalid_links)
         setattr(task, "_runtime_link_total", total)
         setattr(task, "_runtime_link_ok_count", ok_count)
+
+        # 追剧结束后再清一遍失效链接（多链场景下失效即删）
+        if persist_links and task_id > 0:
+            try:
+                def _purge(db):
+                    row = db.get(Task, task_id)
+                    if row is not None:
+                        return purge_invalid_share_links(db, row)
+                    return 0
+
+                self._write_with_session(_purge)
+            except Exception:
+                logger.warning("清理失效分享链接失败 task_id=%s", task_id)
 
         if not trees:
             log.set_stage(last_stage or "execute_drama")

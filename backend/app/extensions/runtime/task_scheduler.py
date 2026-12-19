@@ -6,8 +6,12 @@ import time
 import logging
 from typing import Any
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
@@ -442,6 +446,54 @@ def run_drama_tasks() -> None:
             )
         except Exception as exc:
             logger.exception("追剧联动后置阶段异常 err=%s", str(exc).strip() or type(exc).__name__)
+
+    # 定时追剧结束后约 1 小时，在系统空闲时为「仅主链」任务追加备用链接
+    _schedule_idle_backup_append(delay_hours=1)
+
+
+def _schedule_idle_backup_append(*, delay_hours: float = 1) -> None:
+    try:
+        mgr = task_scheduler_manager
+        if mgr is None or getattr(mgr, "scheduler", None) is None:
+            return
+        tz_name = "Asia/Shanghai"
+        try:
+            with SessionLocal() as db:
+                setting = get_or_create_task_scheduler_setting(db)
+                tz_name = str(getattr(setting, "timezone", "") or "Asia/Shanghai")
+        except Exception:
+            pass
+        run_at = datetime.now(ZoneInfo(tz_name)) + timedelta(hours=float(delay_hours))
+        mgr.scheduler.add_job(
+            run_idle_backup_append,
+            trigger=DateTrigger(run_date=run_at),
+            id="drama_idle_backup_append",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
+        logger.info("已预约空闲补备选任务 run_at=%s", run_at.isoformat())
+    except Exception as e:
+        logger.warning("预约空闲补备选失败: %s", e)
+
+
+def run_idle_backup_append() -> None:
+    from app.services.drama_backup_idle import _is_system_busy, append_backups_for_single_link_tasks
+
+    # 若仍忙，延后 20 分钟再试
+    try:
+        if _is_system_busy():
+            logger.info("空闲补备选：系统仍忙，20 分钟后重试")
+            _schedule_idle_backup_append(delay_hours=20 / 60)
+            return
+    except Exception:
+        pass
+    try:
+        result = append_backups_for_single_link_tasks()
+        logger.info("空闲补备选完成: %s", result)
+    except Exception as e:
+        logger.warning("空闲补备选执行失败: %s", e)
 
 
 def run_sync_execution_recovery() -> None:

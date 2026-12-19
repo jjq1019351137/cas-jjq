@@ -1031,10 +1031,18 @@ class DramaTaskExecutor:
             ):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 continue
-            # 追剧去重始终按去后缀剧名（.mp4/.mkv/.zip/.iso/.ios 等视为同一集）
-            if (not _is_dir(raw)) and mr.is_exists(file_name_re, dest_filename_list, True):
-                continue
-            if _is_dir(raw) and mr.is_exists(file_name_re, dest_filename_list, ignore_extension):
+            # 转存前去重：以「重命名后的文件名去后缀」为准（单链/多链一致）
+            if not _is_dir(raw):
+                renamed_stem = _normalize_name(file_name_re, True)
+                if renamed_stem and any(
+                    _normalize_name(str(x or ""), True) == renamed_stem for x in dest_filename_list
+                ):
+                    self._line(f"跳过: 目标已存在同名剧集（去后缀） {file_name_re}")
+                    continue
+                if mr.is_exists(file_name_re, dest_filename_list, True):
+                    self._line(f"跳过: 目标已存在同名剧集 {file_name_re}")
+                    continue
+            elif mr.is_exists(file_name_re, dest_filename_list, ignore_extension):
                 continue
             candidates.append(
                 {

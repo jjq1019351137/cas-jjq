@@ -302,9 +302,29 @@ class MagicRename:
             file["file_name_re"] = compiled_i_pattern.sub(str(i).zfill(m.group().count("I")), file["file_name_re"])
 
     def is_exists(self, filename: str, filename_list: list[str], ignore_ext: bool = False) -> str | None:
+        """判断目标目录是否已有同名文件。
+
+        ignore_ext=True 时按「重命名后去后缀」比对（大小写不敏感），
+        使 大主宰.S01E102.mp4 / .mkv / .zip / .iso / .ios 视为同一集。
+        """
         if ignore_ext:
-            filename = os.path.splitext(filename)[0]
-            filename_list = [os.path.splitext(f)[0] for f in filename_list]
+            filename = os.path.splitext(str(filename or ""))[0].strip().lower()
+            stems = [os.path.splitext(str(f or ""))[0].strip().lower() for f in filename_list]
+            compiled_i_pattern = self._get_compiled(r"\{I+\}")
+            m = compiled_i_pattern.search(filename)
+            if m:
+                magic_i = m.group()
+                pattern_i = r"\d" * magic_i.count("I")
+                pattern = re.escape(filename).replace(re.escape(magic_i), pattern_i)
+                compiled_exist = re.compile(pattern, re.IGNORECASE)
+                for idx, fn in enumerate(stems):
+                    if compiled_exist.match(fn):
+                        return filename_list[idx]
+                return None
+            for idx, fn in enumerate(stems):
+                if fn == filename:
+                    return filename_list[idx]
+            return None
 
         compiled_i_pattern = self._get_compiled(r"\{I+\}")
         m = compiled_i_pattern.search(filename)

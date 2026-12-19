@@ -161,24 +161,54 @@ def set_share_links_from_urls(db: Session, task: Task, urls: list[str], *, sourc
 def mark_link_status(db: Session, task_id: int, url: str, *, status: str, reason: str | None = None) -> bool:
     """独立更新单条链接状态 + last_checked_at（不存在则忽略）。
 
-    非活跃链接标为 invalid 时直接从列表删除（失效链接自动清理）；
-    活跃链接仍保留并标记，供后续自动修复换链。
+    标为 invalid 时：
+    - 若还有其它链接：直接删除该失效链接；若删的是主链则提升下一条为主链；
+    - 若是唯一链接：保留并标记 invalid，供后续自动修复。
     """
     task = db.get(Task, int(task_id))
     if task is None:
         return False
     url = str(url or "").strip()
+    if not url:
+        return False
     links = load_share_links(task)
     active = str(getattr(task, "shareurl", "") or "").strip()
     status_norm = status if status in _VALID_STATUSES else STATUS_UNKNOWN
-    changed = False
-    if status_norm == STATUS_INVALID and url and url != active:
-        new_links = [x for x in links if x["url"] != url]
-        if len(new_links) != len(links):
-            task.shareurl_list_json = json.dumps(new_links, ensure_ascii=False)
+    if status_norm == STATUS_INVALID:
+        hit = next((x for x in links if x["url"] == url), None)
+        if hit is None:
+            # 链接可能仅存在于 shareurl 字段
+            if url == active and len(links) <= 1:
+                hit = links[0] if links else None
+            if hit is None:
+                return False
+        others = [x for x in links if x["url"] != url]
+        if others:
+            # 多链：失效即删；主链失效时提升下一条
+            if url == active or active == url:
+                task.shareurl = others[0]["url"]
+                others[0]["status"] = STATUS_OK if others[0]["status"] == STATUS_INVALID else others[0]["status"]
+                others[0]["reason"] = None
+                from app.services.start_episode_filter import is_episode_anchor
+
+                if not is_episode_anchor(getattr(task, "startfid", None)):
+                    task.startfid = None
+            task.shareurl_list_json = json.dumps(others, ensure_ascii=False)
+            db.flush()
+            return True
+        # 唯一链接：标记 invalid，保留供修复
+        for link in links:
+            if link["url"] != url:
+                continue
+            link["status"] = STATUS_INVALID
+            link["reason"] = str(reason or "").strip() or None
+            link["last_checked_at"] = _now_iso()
+            task.shareurl_list_json = json.dumps(links, ensure_ascii=False)
             db.flush()
             return True
         return False
+
+    changed = False
     for link in links:
         if link["url"] != url:
             continue
