@@ -27,7 +27,6 @@ from app.models.task_savepath_snapshot import TaskSavepathSnapshot
 from app.services import audit
 from app.services.drama_share_autoupdate import is_115_auto_update_task, resolve_drama_shareurl_update
 from app.services.drive_account_lsdir_scan import trigger_drive_account_lsdir_targeted_scan
-from app.services.system_settings import get_save_rule_runtime_config
 from app.services.task_share_links import (
     STATUS_INVALID,
     STATUS_OK,
@@ -495,6 +494,22 @@ class TaskExecutor:
                 task=task, execution=execution, actor=audit_actor,
                 source=audit_source, ip=audit_ip,
             )
+        # 手动/定时追剧结束后预约：延时 3 分钟空闲补备选链接
+        if (
+            persist_execution
+            and int(getattr(task, "id", 0) or 0) > 0
+            and str(getattr(task, "task_type", "") or "") == "drama"
+        ):
+            try:
+                from app.extensions.runtime.task_scheduler import schedule_drama_backup_append
+
+                schedule_drama_backup_append(delay_minutes=3)
+            except Exception as exc:
+                logger.warning(
+                    "预约空闲补备选失败 task_id=%s err=%s",
+                    int(getattr(task, "id", 0) or 0),
+                    str(exc).strip() or type(exc).__name__,
+                )
         return execution
 
     def _audit_task_run(
@@ -617,11 +632,8 @@ class TaskExecutor:
             task_data["guessit_tmdb_tv_rename_template"] = ""
             task_data["guessit_tmdb_movie_rename_template"] = ""
 
-        try:
-            save_rule_config = self._read_with_session(lambda db: get_save_rule_runtime_config(db))
-            task_data["skip_transferred_history_enabled"] = bool(save_rule_config.get("enable_skip_transferred_history") or False)
-        except Exception:
-            task_data["skip_transferred_history_enabled"] = False
+        # 追剧转存始终启用历史 stem 去重（手动/定时一致）
+        task_data["skip_transferred_history_enabled"] = True
         task_data["transferred_history"] = _normalize_transferred_history(task_data.get("transferred_history"))
 
         if str(getattr(task, "task_type", "") or "") == "drama":

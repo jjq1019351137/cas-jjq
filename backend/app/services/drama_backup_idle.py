@@ -1,4 +1,4 @@
-"""系统空闲时为「仅主链」追剧任务补充备用分享链接。"""
+"""追剧运行后延时触发：系统空闲时为「仅主链」任务补充备用分享链接（约 5 条总量）。"""
 from __future__ import annotations
 
 import logging
@@ -130,7 +130,13 @@ def append_backups_for_single_link_tasks(*, max_tasks: int = 20) -> dict:
                     ok_urls.append(rewritten or raw_url)
                     if len(ok_urls) >= max(0, _REPAIR_KEEP_CANDIDATES - 1):
                         break
-                added = append_backup_share_urls(db, task, ok_urls, source="idle_backup")
+                added = append_backup_share_urls(
+                    db,
+                    task,
+                    ok_urls,
+                    source="idle_backup",
+                    max_total=_REPAIR_KEEP_CANDIDATES,
+                )
                 if added:
                     updated += 1
                     logger.info(

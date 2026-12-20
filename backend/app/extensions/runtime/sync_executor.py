@@ -1580,64 +1580,67 @@ class SyncExecutor:
                     cancel_checker=cancel_checker,
                 )
 
-        # 1) 先复制
-        _dispatch(copy_actions + other_actions)
+        cancelled_exc: SyncCancelled | None = None
 
-        # 2) 单向删除多余：延时>0 时落盘并由独立调度触发，避免占用同步进程。
-        # force_immediate_delete=True 用于延时任务到期执行，禁止再次进入调度分支。
-        if delete_actions:
-            delay_min = 0 if force_immediate_delete else int(getattr(strategy, "one_way_delete_extras_delay_minutes", 5) or 0)
-            if delay_min > 0:
-                from app.services.deferred_sync_delete import schedule_deferred_sync_deletes
+        try:
+            # 1) 先复制
+            _dispatch(copy_actions + other_actions)
 
-                log.set_stage("delete_scheduled")
-                log.section("删除多余文件延时（独立任务）")
-                log.line(f"已调度：{delay_min} 分钟后删除 {len(delete_actions)} 项多余文件")
-                job = schedule_deferred_sync_deletes(
-                    sync_task_id=int(stats.get("sync_task_id") or 0),
-                    execution_id=int(sync_execution_id or 0),
-                    delay_minutes=delay_min,
-                    actions=delete_actions,
-                    strategy={
-                        "overwrite": bool(strategy.overwrite),
-                        "one_way_delete_extras": True,
-                        "one_way_delete_extras_delay_minutes": int(delay_min),
-                        "force_refresh": bool(strategy.force_refresh),
-                        "concurrency": int(strategy.concurrency),
-                        "request_interval_seconds": float(strategy.request_interval_seconds),
-                        "openlist_copy_batch_size": int(strategy.openlist_copy_batch_size),
-                        "unzip_zip_after_sync": bool(strategy.unzip_zip_after_sync),
-                    },
-                )
-                if job:
-                    stats["deferred_delete_job_id"] = str(job.get("id") or "")
-                    stats["deferred_delete_run_at"] = str(job.get("run_at") or "")
-                    stats["deferred_delete_status"] = "scheduled"
-                    stats["deferred_delete_count"] = len(delete_actions)
-                on_persist(True)
-            else:
-                _dispatch(delete_actions)
+            # 2) 单向删除多余：延时>0 时落盘并由独立调度触发，避免占用同步进程。
+            # force_immediate_delete=True 用于延时任务到期执行，禁止再次进入调度分支。
+            if delete_actions:
+                delay_min = 0 if force_immediate_delete else int(getattr(strategy, "one_way_delete_extras_delay_minutes", 5) or 0)
+                if delay_min > 0:
+                    from app.services.deferred_sync_delete import schedule_deferred_sync_deletes
 
-        # 3) 复制成功的 zip：解压 → 按前缀重命名 → 删 zip（放在删除多余之后，避免解压出的文件被当成多余删掉）
+                    log.set_stage("delete_scheduled")
+                    log.section("删除多余文件延时（独立任务）")
+                    log.line(f"已调度：{delay_min} 分钟后删除 {len(delete_actions)} 项多余文件")
+                    job = schedule_deferred_sync_deletes(
+                        sync_task_id=int(stats.get("sync_task_id") or 0),
+                        execution_id=int(sync_execution_id or 0),
+                        delay_minutes=delay_min,
+                        actions=delete_actions,
+                        strategy={
+                            "overwrite": bool(strategy.overwrite),
+                            "one_way_delete_extras": True,
+                            "one_way_delete_extras_delay_minutes": int(delay_min),
+                            "force_refresh": bool(strategy.force_refresh),
+                            "concurrency": int(strategy.concurrency),
+                            "request_interval_seconds": float(strategy.request_interval_seconds),
+                            "openlist_copy_batch_size": int(strategy.openlist_copy_batch_size),
+                            "unzip_zip_after_sync": bool(strategy.unzip_zip_after_sync),
+                        },
+                    )
+                    if job:
+                        stats["deferred_delete_job_id"] = str(job.get("id") or "")
+                        stats["deferred_delete_run_at"] = str(job.get("run_at") or "")
+                        stats["deferred_delete_status"] = "scheduled"
+                        stats["deferred_delete_count"] = len(delete_actions)
+                    on_persist(True)
+                else:
+                    _dispatch(delete_actions)
+        except SyncCancelled as exc:
+            cancelled_exc = exc
+            log.line(f"复制阶段已取消，继续收尾 ZIP：{exc.message or 'cancelled'}")
+
+        # 3) 本次已下载 + 目标目录已存在的 zip：解压 → 按前缀重命名 → 删 zip
+        # 即使中途取消也必须执行（收尾阶段不再响应取消）
         if bool(getattr(strategy, "unzip_zip_after_sync", True)):
-            zip_targets = [
-                a
-                for a in copy_actions
-                if str(a.get("dst_rel") or "").lower().endswith(".zip") and isinstance(a.get("dst"), Endpoint)
-            ]
+            zip_targets = self._collect_zip_targets_for_unzip(copy_actions)
             if zip_targets:
                 log.set_stage("unzip_zip")
-                log.section("解压同步的 ZIP")
+                log.section("解压同步的 ZIP" + ("（取消后收尾）" if cancelled_exc is not None else ""))
                 self._unzip_synced_zips(
                     zip_targets,
                     strategy=strategy,
                     log=log,
                     push_event=_append_event,
                     display_path=display_path,
-                    cancel_checker=cancel_checker,
+                    cancel_checker=None if cancelled_exc is not None else cancel_checker,
                 )
 
-        # 4) .iso/.ios → .mp4（含本次复制 + 历史残留改名）
+        # 4) .iso/.ios → .mp4（含本次复制 + 历史残留改名；取消后同样收尾）
         alias_targets = [
             a
             for a in copy_actions
@@ -1650,7 +1653,7 @@ class SyncExecutor:
         alias_targets.extend(alias_rename_actions)
         if alias_targets:
             log.set_stage("rename_alias_ext")
-            log.section("规范化 .iso/.ios → .mp4")
+            log.section("规范化 .iso/.ios → .mp4" + ("（取消后收尾）" if cancelled_exc is not None else ""))
             self._rename_alias_video_exts(
                 alias_targets,
                 strategy=strategy,
@@ -1660,6 +1663,8 @@ class SyncExecutor:
             )
 
         on_persist(True)
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
     def _apply_server_actions(
         self,
@@ -2523,6 +2528,69 @@ class SyncExecutor:
         client.fs_rename(abs_iso, mp4_name)
         log.line(f"alias rename: {iso_rel} -> {mp4_rel}")
 
+    def _collect_zip_targets_for_unzip(self, copy_actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """收集需解压的 zip：本次复制目标 + 同目录已存在的 .zip。"""
+        result: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        dirs_by_ep: dict[tuple[str, str], set[str]] = {}
+
+        def _add(dst: Endpoint, dst_rel: str) -> None:
+            rel = _norm_rel(dst_rel)
+            if not rel.lower().endswith(".zip"):
+                return
+            key = (dst.type, dst.path, rel)
+            if key in seen:
+                return
+            seen.add(key)
+            result.append({"dst": dst, "dst_rel": rel})
+
+        for a in copy_actions:
+            dst = a.get("dst")
+            if not isinstance(dst, Endpoint):
+                continue
+            dst_rel = _norm_rel(str(a.get("dst_rel") or ""))
+            if not dst_rel:
+                continue
+            if dst_rel.lower().endswith(".zip"):
+                _add(dst, dst_rel)
+            dir_rel = posixpath.dirname(dst_rel) or ""
+            dirs_by_ep.setdefault((dst.type, dst.path), set()).add(dir_rel)
+
+        for (ep_type, ep_path), dirs in dirs_by_ep.items():
+            ep = Endpoint(type=ep_type, path=ep_path)  # type: ignore[arg-type]  # ep_type 来自 Endpoint.type
+            for dir_rel in dirs:
+                try:
+                    for zip_rel in self._list_zip_rels_in_dir(ep, dir_rel):
+                        _add(ep, zip_rel)
+                except Exception:
+                    continue
+        return result
+
+    def _list_zip_rels_in_dir(self, dst: Endpoint, dir_rel: str) -> list[str]:
+        """列出目标端某相对目录下的 .zip 文件（非递归）。"""
+        dir_rel = _norm_rel(dir_rel)
+        out: list[str] = []
+        if dst.type == "local":
+            root = _local_sync_root()
+            base = _resolve_local_path(root, dst.path)
+            folder = _resolve_local_path(base, dir_rel) if dir_rel else base
+            if not folder.exists() or not folder.is_dir():
+                return out
+            for p in folder.iterdir():
+                if p.is_file() and p.suffix.lower() == ".zip":
+                    rel = p.name if not dir_rel else f"{dir_rel}/{p.name}"
+                    out.append(_norm_rel(rel))
+            return out
+        if dst.type == "openlist":
+            client = self._get_openlist_client()
+            abs_dir = _join_openlist(dst.path, dir_rel) if dir_rel else (dst.path or "/")
+            for name in self._list_openlist_file_names(client, abs_dir):
+                if str(name).lower().endswith(".zip"):
+                    rel = name if not dir_rel else f"{dir_rel}/{name}"
+                    out.append(_norm_rel(rel))
+            return out
+        return out
+
     def _unzip_synced_zips(
         self,
         zip_actions: list[dict[str, Any]],
@@ -2546,6 +2614,9 @@ class SyncExecutor:
                 continue
             seen.add(key)
             path = display_path(dst, dst_rel)
+            if not self._zip_exists_at(dst, dst_rel):
+                push_event("unzip", "skipped", path, message="not_found")
+                continue
             push_event("unzip", "syncing", path)
             try:
                 if dst.type == "local":
@@ -2563,10 +2634,31 @@ class SyncExecutor:
                     push_event("unzip", "skipped", path, message="netdisk_unsupported")
                     continue
                 push_event("unzip", "success", path)
+            except SyncCancelled:
+                raise
             except Exception as e:
                 msg = str(e).strip() or type(e).__name__
                 log.line(f"[fail] unzip {path}: {msg}")
                 push_event("unzip", "failed", path, message=msg)
+
+    def _zip_exists_at(self, dst: Endpoint, dst_rel: str) -> bool:
+        dst_rel = _norm_rel(dst_rel)
+        try:
+            if dst.type == "local":
+                root = _local_sync_root()
+                base = _resolve_local_path(root, dst.path)
+                zip_path = _resolve_local_path(base, dst_rel)
+                return zip_path.exists() and zip_path.is_file()
+            if dst.type == "openlist":
+                client = self._get_openlist_client()
+                abs_zip = _join_openlist(dst.path, dst_rel)
+                dir_path = posixpath.dirname(abs_zip) or "/"
+                zip_name = posixpath.basename(abs_zip)
+                names = self._list_openlist_file_names(client, dir_path)
+                return zip_name in names
+        except Exception:
+            return False
+        return False
 
     def _unzip_local_zip(self, dst: Endpoint, dst_rel: str, *, strategy: Strategy, log: ExecutionLog) -> None:
         root = _local_sync_root()

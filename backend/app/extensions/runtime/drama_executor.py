@@ -369,8 +369,7 @@ class DramaTaskExecutor:
         target_name: str,
         size: int | None = None,
     ) -> bool:
-        if not bool(self.task_data.get("skip_transferred_history_enabled")):
-            return False
+        # 手动/定时转存一律按历史 stem 去重（设置项仅作兼容保留，不再关闭比对）
         candidates = {
             self._history_name_key(origin_name),
             self._history_name_key(target_name),

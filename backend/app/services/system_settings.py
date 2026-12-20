@@ -35,7 +35,9 @@ def get_or_create_system_config(db: Session, *, config_key: str) -> SystemConfig
 def load_save_rule_config(item: SystemConfig) -> dict[str, object]:
     raw = _load_json(item.config_json)
     return {
-        "enable_skip_transferred_history": bool(raw.get("enable_skip_transferred_history") or False),
+        "enable_skip_transferred_history": bool(
+            True if "enable_skip_transferred_history" not in raw else raw.get("enable_skip_transferred_history")
+        ),
     }
 
 

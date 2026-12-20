@@ -4,7 +4,7 @@ from pydantic import BaseModel
 
 
 class SaveRuleConfigOut(BaseModel):
-    enable_skip_transferred_history: bool = False
+    enable_skip_transferred_history: bool = True
 
 
 class SaveRuleConfigUpdateIn(BaseModel):

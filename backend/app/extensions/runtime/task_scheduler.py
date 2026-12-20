@@ -447,14 +447,16 @@ def run_drama_tasks() -> None:
         except Exception as exc:
             logger.exception("追剧联动后置阶段异常 err=%s", str(exc).strip() or type(exc).__name__)
 
-    # 定时追剧结束后约 1 小时，在系统空闲时为「仅主链」任务追加备用链接
-    _schedule_idle_backup_append(delay_hours=1)
+    # 定时追剧（含联动）结束后延时 3 分钟，空闲时为「仅主链」任务追加备用链接
+    schedule_drama_backup_append(delay_minutes=3)
 
 
-def _schedule_idle_backup_append(*, delay_hours: float = 1) -> None:
+def schedule_drama_backup_append(*, delay_minutes: float = 3) -> None:
+    """追剧定时/手动运行后预约：延时补充主链任务的备用分享链接。"""
     try:
         mgr = task_scheduler_manager
         if mgr is None or getattr(mgr, "scheduler", None) is None:
+            logger.warning("预约空闲补备选失败: scheduler 未启动")
             return
         tz_name = "Asia/Shanghai"
         try:
@@ -463,7 +465,8 @@ def _schedule_idle_backup_append(*, delay_hours: float = 1) -> None:
                 tz_name = str(getattr(setting, "timezone", "") or "Asia/Shanghai")
         except Exception:
             pass
-        run_at = datetime.now(ZoneInfo(tz_name)) + timedelta(hours=float(delay_hours))
+        minutes = max(0.5, float(delay_minutes))
+        run_at = datetime.now(ZoneInfo(tz_name)) + timedelta(minutes=minutes)
         mgr.scheduler.add_job(
             run_idle_backup_append,
             trigger=DateTrigger(run_date=run_at),
@@ -473,19 +476,26 @@ def _schedule_idle_backup_append(*, delay_hours: float = 1) -> None:
             coalesce=True,
             misfire_grace_time=3600,
         )
-        logger.info("已预约空闲补备选任务 run_at=%s", run_at.isoformat())
+        logger.info("已预约空闲补备选任务 delay_minutes=%s run_at=%s", minutes, run_at.isoformat())
     except Exception as e:
         logger.warning("预约空闲补备选失败: %s", e)
+
+
+# 兼容旧名
+def _schedule_idle_backup_append(*, delay_hours: float = 0.05, delay_minutes: float | None = None) -> None:
+    if delay_minutes is None:
+        delay_minutes = float(delay_hours) * 60.0
+    schedule_drama_backup_append(delay_minutes=float(delay_minutes))
 
 
 def run_idle_backup_append() -> None:
     from app.services.drama_backup_idle import _is_system_busy, append_backups_for_single_link_tasks
 
-    # 若仍忙，延后 20 分钟再试
+    # 若仍忙（追剧/同步进行中），延后 3 分钟再试
     try:
         if _is_system_busy():
-            logger.info("空闲补备选：系统仍忙，20 分钟后重试")
-            _schedule_idle_backup_append(delay_hours=20 / 60)
+            logger.info("空闲补备选：系统仍忙，3 分钟后重试")
+            schedule_drama_backup_append(delay_minutes=3)
             return
     except Exception:
         pass
