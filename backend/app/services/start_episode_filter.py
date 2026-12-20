@@ -18,6 +18,9 @@ _RE_SE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee][Pp]?(\d{1,4})\b")
 _RE_E_ONLY = re.compile(r"(?<![A-Za-z0-9])[Ee][Pp]?(\d{1,4})\b")
 # 纯数字锚点：92 / E92
 _RE_BARE = re.compile(r"^[Ee]?(\d{1,4})$")
+# 分享侧常见：87(1).zip / 104（1） / 103.4k.mp4
+_RE_DUP_PAREN = re.compile(r"[\(（]\d+[\)）]\s*$")
+_RE_LEADING_EP = re.compile(r"^(\d{1,4})(?:[.\-_].*)?$")
 
 
 def format_episode_anchor(season: int | None, episode: int) -> str:
@@ -43,14 +46,38 @@ def parse_episode_anchor(value: str | None) -> tuple[int | None, int] | None:
     if m:
         return None, int(m.group(1))
 
-    m = _RE_BARE.match(candidate)
-    if m:
-        return None, int(m.group(1))
+    # 87(1) / 104（2）→ 先去掉重复后缀再按纯数字解析
+    stripped = _RE_DUP_PAREN.sub("", candidate).strip()
+    for item in (stripped, candidate):
+        if not item:
+            continue
+        m = _RE_BARE.match(item)
+        if m:
+            return None, int(m.group(1))
+        m = _RE_LEADING_EP.match(item)
+        if m:
+            return None, int(m.group(1))
 
     season, episode = extract_progress(candidate)
     if episode is not None and int(episode) > 0:
         return (int(season) if season is not None and int(season) > 0 else None), int(episode)
     return None
+
+
+def episode_keys_compatible(
+    left: tuple[int | None, int] | None,
+    right: tuple[int | None, int] | None,
+) -> bool:
+    """同集判定：集数相同，且季号缺失或一致（E104 可匹配 S01E104）。"""
+    if left is None or right is None:
+        return False
+    ls, le = left
+    rs, re_ = right
+    if int(le) != int(re_):
+        return False
+    if ls is None or rs is None:
+        return True
+    return int(ls) == int(rs)
 
 
 def is_episode_anchor(value: str | None) -> bool:

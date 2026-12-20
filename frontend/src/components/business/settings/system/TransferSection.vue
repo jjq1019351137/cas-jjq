@@ -203,7 +203,7 @@ async function clearTask(group: HistoryGroup) {
           <div class="min-w-0">
             <div class="text-sm font-medium text-[hsl(var(--foreground))]">跳过已转存历史</div>
             <p class="mt-0.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-              手动/定时转存都会按「去后缀」比对已转存历史，跳过重复剧集（始终启用）。
+              历史只记录重命名后的剧名（如 大主宰.S01E104.mp4），再次转存按去后缀比对，同集不同后缀不重复转存。
             </p>
           </div>
           <ToggleSwitch v-model="form.skipTransferred" disabled />

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
@@ -78,6 +79,12 @@ def _normalize_transferred_history(entries: list[Any] | None) -> list[dict[str, 
         target_name = str(raw.get("target_name") or "").strip()
         saved_fid = str(raw.get("saved_fid") or "").strip() or None
         saved_at = str(raw.get("saved_at") or "").strip() or None
+        size_raw = raw.get("size")
+        size: int | None
+        try:
+            size = int(size_raw) if size_raw is not None and str(size_raw).strip() != "" else None
+        except Exception:
+            size = None
         if not origin_name and not target_name:
             continue
         result.append(
@@ -86,6 +93,7 @@ def _normalize_transferred_history(entries: list[Any] | None) -> list[dict[str, 
                 "target_name": target_name or None,
                 "saved_fid": saved_fid,
                 "saved_at": saved_at,
+                "size": size,  # type: ignore[dict-item]
             }
         )
     return result
@@ -95,21 +103,36 @@ def _merge_transferred_history(
     existing: list[dict[str, str | None]] | None,
     new_entries: list[dict[str, str | None]] | None,
 ) -> list[dict[str, str | None]]:
-    merged: list[dict[str, str | None]] = []
-    seen: set[tuple[str, str]] = set()
+    """按「重命名后去后缀」合并；同剧名不同后缀只保留一条。"""
+    by_stem: dict[str, dict[str, str | None]] = {}
+    order: list[str] = []
+
+    def _target_stem(item: dict[str, str | None]) -> str:
+        text = str(item.get("target_name") or item.get("origin_name") or "").strip()
+        if not text:
+            return ""
+        return os.path.splitext(text)[0].strip().lower() or text.strip().lower()
+
     for raw in (existing or []) + (new_entries or []):
         item = _normalize_transferred_history([raw])
         if not item:
             continue
         current = item[0]
-        origin_name = str(current.get("origin_name") or "").strip()
-        target_name = str(current.get("target_name") or "").strip()
-        key = (origin_name, target_name)
-        if key in seen:
+        # 规范：target_name 必须是重命名后的剧名
+        if not str(current.get("target_name") or "").strip():
+            current["target_name"] = current.get("origin_name")
+        stem = _target_stem(current)
+        if not stem:
             continue
-        seen.add(key)
-        merged.append(current)
-    return merged
+        prev = by_stem.get(stem)
+        if prev is None:
+            by_stem[stem] = current
+            order.append(stem)
+            continue
+        # 同剧名：保留较新记录；体积仅作并列参考
+        if str(current.get("saved_at") or "") >= str(prev.get("saved_at") or ""):
+            by_stem[stem] = current
+    return [by_stem[stem] for stem in order]
 
 
 @dataclass(slots=True)

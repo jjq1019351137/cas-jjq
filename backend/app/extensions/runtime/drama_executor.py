@@ -332,7 +332,10 @@ class DramaTaskExecutor:
         return result
 
     def _history_name_key(self, name: str | None) -> str:
-        """历史去重键：始终忽略后缀（遮天S1E156.mp4/.mkv/.zip 视为同一集）。"""
+        """历史去重键：仅用「重命名后文件名」去后缀。
+
+        例：大主宰.S01E104.mp4 / .zip / .iso / .mkv → 大主宰.s01e104
+        """
         text = str(name or "").strip()
         if not text:
             return ""
@@ -341,9 +344,18 @@ class DramaTaskExecutor:
     def _build_history_indexes(
         self, entries: list[dict[str, str | None]]
     ) -> tuple[set[str], dict[str, int]]:
+        """索引只收录重命名后的 target_name（去后缀）。"""
         names: set[str] = set()
         sizes: dict[str, int] = {}
         for item in entries:
+            target_name = str(item.get("target_name") or "").strip()
+            if not target_name:
+                # 兼容旧数据：无 target 时才回退 origin
+                target_name = str(item.get("origin_name") or "").strip()
+            normalized = self._history_name_key(target_name)
+            if not normalized:
+                continue
+            names.add(normalized)
             entry_size = None
             try:
                 raw_size = item.get("size")  # type: ignore[attr-defined]
@@ -351,15 +363,10 @@ class DramaTaskExecutor:
                     entry_size = int(raw_size)  # type: ignore[arg-type]
             except Exception:
                 entry_size = None
-            for key in ("origin_name", "target_name"):
-                normalized = self._history_name_key(item.get(key))
-                if not normalized:
-                    continue
-                names.add(normalized)
-                if entry_size is not None:
-                    prev = sizes.get(normalized)
-                    if prev is None or entry_size > prev:
-                        sizes[normalized] = entry_size
+            if entry_size is not None:
+                prev = sizes.get(normalized)
+                if prev is None or entry_size > prev:
+                    sizes[normalized] = entry_size
         return names, sizes
 
     def _is_history_transferred(
@@ -369,28 +376,13 @@ class DramaTaskExecutor:
         target_name: str,
         size: int | None = None,
     ) -> bool:
-        # 手动/定时转存一律按历史 stem 去重（设置项仅作兼容保留，不再关闭比对）
-        candidates = {
-            self._history_name_key(origin_name),
-            self._history_name_key(target_name),
-        }
-        candidates.discard("")
-        if not candidates:
+        """按重命名后剧名去后缀比对历史；同集不同后缀一律跳过，不再因体积更大重存。"""
+        _ = origin_name
+        _ = size
+        key = self._history_name_key(target_name)
+        if not key:
             return False
-        matched = [item for item in candidates if item in self.history_name_set]
-        if not matched:
-            return False
-        # 同剧集已转存时：若当前候选体积明确更大，则不跳过（多链接择优更大文件）
-        if size is not None:
-            try:
-                size_i = int(size)
-            except Exception:
-                size_i = None
-            if size_i is not None:
-                known = [self.history_size_by_key[k] for k in matched if k in self.history_size_by_key]
-                if known and size_i > max(known):
-                    return False
-        return True
+        return key in self.history_name_set
 
     def _remember_saved_history(self, *, saved_fids: list[str], plan: list[DramaPlanItem]) -> None:
         if not saved_fids or not plan:
@@ -401,8 +393,9 @@ class DramaTaskExecutor:
             saved_fid = str(saved_fids[idx] or "").strip() or None
             item = plan[idx]
             origin_name = str(item.origin_name or "").strip() or None
-            target_name = str(item.target_name or "").strip() or None
-            if not origin_name and not target_name:
+            # 历史只以重命名后的剧名为准
+            target_name = str(item.target_name or "").strip() or origin_name
+            if not target_name:
                 continue
             size = item.size
             try:
@@ -417,15 +410,14 @@ class DramaTaskExecutor:
                 "size": size,
             }
             self.saved_history_entries.append(entry)
-            for value in (origin_name, target_name):
-                normalized = self._history_name_key(value)
-                if not normalized:
-                    continue
-                self.history_name_set.add(normalized)
-                if size is not None:
-                    prev = self.history_size_by_key.get(normalized)
-                    if prev is None or size > prev:
-                        self.history_size_by_key[normalized] = size
+            normalized = self._history_name_key(target_name)
+            if not normalized:
+                continue
+            self.history_name_set.add(normalized)
+            if size is not None:
+                prev = self.history_size_by_key.get(normalized)
+                if prev is None or size > prev:
+                    self.history_size_by_key[normalized] = size
 
     def _retry(
         self,
@@ -499,18 +491,20 @@ class DramaTaskExecutor:
             self._line(f"FAIL: 创建目录失败 {full_path} err={str(exc).strip() or type(exc).__name__}")
             return None
 
-    def _list_dest_names(self, dest_fid: str, ignore_extension: bool) -> set[str]:
+    def _list_dest_file_names(self, dest_fid: str) -> list[str]:
         listing = self._ls_dir(dest_fid)
         raw_items = (((listing or {}).get("data") or {}).get("list")) or []
-        names: set[str] = set()
+        names: list[str] = []
         for raw in raw_items:
             if _is_dir(raw):
                 continue
             name = _get_name(raw)
-            if not name:
-                continue
-            names.add(_normalize_name(name, ignore_extension))
+            if name:
+                names.append(name)
         return names
+
+    def _list_dest_names(self, dest_fid: str, ignore_extension: bool) -> set[str]:
+        return {_normalize_name(name, ignore_extension) for name in self._list_dest_file_names(dest_fid)}
 
     def _fetch_share_items(self, *, pwd_id: str, stoken: str, pdir_fid: str) -> list[dict[str, Any]]:
         def _validate(detail: dict[str, Any]) -> RetryResult:
@@ -883,6 +877,7 @@ class DramaTaskExecutor:
                 continue
             self._line(f"转存: {share_dir_name}/{name}")
             tree.create_node(f"{name} -> {name}", f"file-{dest_dir_name}-{fid}", parent=parent_node)
+            dest_file_names.add(_normalize_name(name, True))
 
     def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
         """子目录内容过滤规则：子目录内文件沿用任务 pattern（含魔法正则转换）过滤"""
@@ -1030,7 +1025,7 @@ class DramaTaskExecutor:
             ):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 continue
-            # 转存前去重：以「重命名后的文件名去后缀」为准（单链/多链一致）
+            # 转存前去重：按「重命名后去后缀」比对目标目录（跨 .mp4/.mkv/.zip/.iso）
             if not _is_dir(raw):
                 renamed_stem = _normalize_name(file_name_re, True)
                 if renamed_stem and any(
@@ -1061,7 +1056,7 @@ class DramaTaskExecutor:
             except Exception:
                 return None
 
-        # 多链接/多后缀：同 stem 只保留体积/时间最优的一份
+        # 按「重命名后去后缀」归并，同剧名不同后缀只留体积/时间最优的一份
         best: dict[str, tuple[tuple[float, float], int]] = {}
         for idx, f in enumerate(candidates):
             target = str(f.get("file_name_re") or "")
