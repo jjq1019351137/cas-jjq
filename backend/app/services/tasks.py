@@ -283,6 +283,23 @@ def set_task_enabled(db: Session, task_id: int, enabled: bool) -> Task:
     return task
 
 
+def set_task_auto_repair(db: Session, task_id: int, enabled: bool) -> Task:
+    """只改自动修复开关，不触碰分享链接和封禁状态。未写入时视为开启。"""
+    task = get_task(db, task_id)
+    extra: dict = {}
+    raw = getattr(task, "extra_json", None)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                extra = parsed
+        except Exception:
+            extra = {}
+    extra["auto_repair_shareurl"] = bool(enabled)
+    task.extra_json = json.dumps(extra, ensure_ascii=False)
+    return task
+
+
 def delete_task(db: Session, task_id: int) -> None:
     task = get_task(db, task_id)
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == str(task.task_uid)).delete(synchronize_session=False)

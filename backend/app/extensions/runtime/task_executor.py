@@ -1092,6 +1092,8 @@ class TaskExecutor:
                             "OK: 已自动修复换链"
                             f"{se} new={str(item.get('new_shareurl') or '').strip()}"
                         )
+                    elif int((repair_result or {}).get("auto_repair_disabled") or 0) > 0 and int((repair_result or {}).get("checked") or 0) == 0:
+                        log.line("跳过: 已关闭自动修复，分享失效后不会自动恢复")
                     elif int((repair_result or {}).get("checked") or 0) > 0:
                         log.line("跳过: 未找到可用的替换链接")
                     else:

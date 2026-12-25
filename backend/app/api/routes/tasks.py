@@ -54,6 +54,7 @@ from app.schemas.task import (
     SavepathSnapshotSyncItemOut,
     SavepathSnapshotSyncOut,
     StopCompletedDramaTasksOut,
+    TaskAutoRepairIn,
     TaskCreateIn,
     TaskExecutionOut,
     TaskOut,
@@ -80,7 +81,7 @@ from app.services.drama_share_repair import repair_banned_drama_tasks
 from app.services.task_scheduler import get_or_create_task_scheduler_setting, update_task_scheduler_setting
 from app.services.task_share_links import check_task_share_links, load_share_links, promote_link
 from app.services.resource_search import fetch_task_suggestions, verify_task_suggestions
-from app.services.tasks import create_task, delete_task, get_task, list_tasks_recent_executions, set_task_enabled, update_task
+from app.services.tasks import create_task, delete_task, get_task, list_tasks_recent_executions, set_task_auto_repair, set_task_enabled, update_task
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 
 router = APIRouter()
@@ -983,6 +984,25 @@ def patch_task_status(request: Request, task_id: int, payload: TaskStatusIn, cur
     return _task_out(db, task)
 
 
+@router.patch('/{task_id:int}/auto-repair', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+def patch_task_auto_repair(request: Request, task_id: int, payload: TaskAutoRepairIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = set_task_auto_repair(db, task_id, payload.enabled)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='task.auto_repair',
+        target_type='task',
+        target_id=str(task_id),
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+        detail=f'auto_repair_shareurl={payload.enabled}',
+    )
+    db.commit()
+    db.refresh(task)
+    return _task_out(db, task)
+
+
 @router.delete('/{task_id:int}', dependencies=[Depends(require_permissions(TASK_WRITE))])
 def delete_task_by_id(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     delete_task(db, task_id)
@@ -1481,7 +1501,7 @@ def patch_task_scheduler_setting(request: Request, payload: TaskSchedulerSetting
 
 @router.post("/repair-banned", response_model=RepairBannedTasksOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_repair_banned_tasks(db: Session = Depends(get_db)) -> RepairBannedTasksOut:
-    result = repair_banned_drama_tasks(db)
+    result = repair_banned_drama_tasks(db, respect_toggle=False)
     return RepairBannedTasksOut(**(result or {}))
 
 

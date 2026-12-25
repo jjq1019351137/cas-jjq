@@ -5,6 +5,7 @@ import {
   deleteTask,
   runTask,
   setTaskStatus,
+  setTaskAutoRepair,
   repairBannedDramaTasks,
   stopCompletedDramaTasks,
   syncDramaSavepathSnapshots,
@@ -53,6 +54,15 @@ export function useSetTaskStatusMutation() {
   return useMutation({
     mutationFn: ({ taskId, enabled }: { taskId: number; enabled: boolean }) =>
       setTaskStatus(taskId, enabled),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
+  })
+}
+
+export function useSetTaskAutoRepairMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ taskId, enabled }: { taskId: number; enabled: boolean }) =>
+      setTaskAutoRepair(taskId, enabled),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
   })
 }

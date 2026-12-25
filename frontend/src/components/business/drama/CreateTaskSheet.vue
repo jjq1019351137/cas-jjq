@@ -72,6 +72,7 @@ const state = reactive({
   enddate: '',
   enabled: true,
   auto_update_115_shareurl: true,
+  auto_repair_shareurl: true,
   sync_task_uids: [] as string[],
   sort_index: 1 as number | null,
   startfid: '',
@@ -306,6 +307,7 @@ watch(
       state.enddate = task.enddate || ''
       state.enabled = task.enabled
       state.auto_update_115_shareurl = Boolean(task.extra?.auto_update_115_shareurl ?? true)
+      state.auto_repair_shareurl = task.extra?.auto_repair_shareurl !== false
       state.update_subdir_resave_mode = String(task.extra?.update_subdir_resave_mode || 'none') as any
       const extra = task.extra || {}
       const rw = Array.isArray((extra as any).runweek) ? (extra as any).runweek : []
@@ -401,6 +403,7 @@ function resetForm() {
   state.enddate = ''
   state.enabled = true
   state.auto_update_115_shareurl = true
+  state.auto_repair_shareurl = true
   state.sync_task_uids = []
   state.sort_index = 1
   state.startfid = ''
@@ -1453,10 +1456,12 @@ function onSyncDragEnd() {
 function buildPayload() {
   const accountName = state.account_choice !== '__AUTO__' ? state.account_choice : null
   const extra: Record<string, any> = {
+    ...(isEditing.value ? props.editTask?.extra || {} : {}),
     runweek_mode: state.runweek_mode,
     runweek: state.runweek_mode === 'auto' ? [] : [...state.runweek],
     update_subdir_resave_mode: state.update_subdir_resave_mode,
     auto_update_115_shareurl: Boolean(state.auto_update_115_shareurl),
+    auto_repair_shareurl: state.auto_repair_shareurl !== false,
   }
   return {
     task_type: 'drama',

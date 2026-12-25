@@ -1,5 +1,7 @@
 export type TaskExtraConfig = Record<string, any> & {
   auto_update_115_shareurl?: boolean | null
+  /** 分享失效后是否自动换链。缺省视为开启 */
+  auto_repair_shareurl?: boolean | null
 }
 
 export type TaskShareUrlItem = {

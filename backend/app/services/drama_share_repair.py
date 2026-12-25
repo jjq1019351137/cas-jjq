@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -143,6 +144,20 @@ def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
     return f"{base}#/list/share/{f}"
 
 
+def is_auto_repair_enabled(task: object) -> bool:
+    """分享失效后是否自动换链。未配置时默认开启，仅显式关闭才跳过。"""
+    raw = getattr(task, "extra_json", None)
+    if not raw:
+        return True
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return True
+    if not isinstance(data, dict) or "auto_repair_shareurl" not in data:
+        return True
+    return bool(data.get("auto_repair_shareurl"))
+
+
 def _pick_drive_type(db: Session, task: Task) -> str | None:
     account_name = str(getattr(task, "account_name", "") or "").strip()
     if account_name:
@@ -232,8 +247,12 @@ def repair_banned_drama_tasks(
     task_ids: set[int] | None = None,
     audit_actor: object = None,
     audit_source: str = audit.SOURCE_AUTO,
+    respect_toggle: bool = True,
 ) -> dict:
-    """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。"""
+    """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。
+
+    respect_toggle 为真时，跳过已关闭自动修复的任务（分享失效后不自动换链）。
+    """
     debug = _debug_enabled()
     stmt = select(Task).where(Task.enabled.is_(True), Task.task_type == "drama")
     if task_ids:
@@ -247,9 +266,15 @@ def repair_banned_drama_tasks(
     if debug:
         logger.debug(f"[repair] invalid_shareurls_matched={len(invalid_shareurls)}")
     targets: list[Task] = []
+    auto_repair_disabled = 0
     for task in rows:
         task_id = int(getattr(task, "id", 0) or 0)
         taskname = str(getattr(task, "taskname", "") or "")
+        if respect_toggle and not is_auto_repair_enabled(task):
+            auto_repair_disabled += 1
+            if debug:
+                logger.debug(f"[repair] skip task_id={task_id} name={taskname} reason=auto_repair_disabled")
+            continue
         ban = str(getattr(task, "shareurl_ban", "") or "").strip()
         shareurl = str(getattr(task, "shareurl", "") or "").strip()
         is_invalid = bool(shareurl and shareurl in invalid_shareurls)
@@ -276,8 +301,8 @@ def repair_banned_drama_tasks(
     if not targets:
         if debug:
             logger.debug("[repair] no_targets")
-        logger.info("[repair] done checked=0 repaired=0 targets=0")
-        return {"checked": 0, "repaired": 0, "items": []}
+        logger.info("[repair] done checked=0 repaired=0 targets=0 disabled=%s", auto_repair_disabled)
+        return {"checked": 0, "repaired": 0, "items": [], "auto_repair_disabled": auto_repair_disabled}
 
     logger.info("[repair] targets=%s", len(targets))
     repaired: list[dict] = []
@@ -638,7 +663,7 @@ def repair_banned_drama_tasks(
         if debug:
             logger.debug(f"[repair] done checked={len(targets)} repaired=0 db_changed={db_changed}")
         logger.info("[repair] done checked=%s repaired=0 db_changed=%s", len(targets), db_changed)
-        return {"checked": len(targets), "repaired": 0, "items": []}
+        return {"checked": len(targets), "repaired": 0, "items": [], "auto_repair_disabled": auto_repair_disabled}
 
     db.commit()
     if debug:
@@ -661,7 +686,12 @@ def repair_banned_drama_tasks(
     except Exception:
         pass
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)
-    return {"checked": len(targets), "repaired": len(repaired), "items": repaired}
+    return {
+        "checked": len(targets),
+        "repaired": len(repaired),
+        "items": repaired,
+        "auto_repair_disabled": auto_repair_disabled,
+    }
 
 
 def _audit_repair_items(repaired: list[dict], *, actor: object = None, source: str = audit.SOURCE_AUTO) -> None:

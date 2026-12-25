@@ -27,6 +27,7 @@ import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tas
 import {
   useDeleteTaskMutation,
   useSetTaskStatusMutation,
+  useSetTaskAutoRepairMutation,
   useRepairBannedMutation,
   useStopCompletedMutation,
   useSyncSnapshotsMutation,
@@ -63,6 +64,7 @@ const { data: driveAccounts } = useDriveAccountsQuery()
 // Mutations
 const deleteMutation = useDeleteTaskMutation()
 const statusMutation = useSetTaskStatusMutation()
+const autoRepairMutation = useSetTaskAutoRepairMutation()
 const repairMutation = useRepairBannedMutation()
 const stopMutation = useStopCompletedMutation()
 const syncMutation = useSyncSnapshotsMutation()
@@ -375,6 +377,17 @@ function handleToggleStatus(task: TaskItem) {
     { taskId: task.id, enabled: !task.enabled },
     {
       onSuccess: () => toast.success(task.enabled ? '已暂停' : '已启用'),
+      onError: (e: any) => toast.error(e?.message || '操作失败'),
+    },
+  )
+}
+
+function handleToggleAutoRepair(task: TaskItem) {
+  const enabled = task.extra?.auto_repair_shareurl === false
+  autoRepairMutation.mutate(
+    { taskId: task.id, enabled },
+    {
+      onSuccess: () => toast.success(enabled ? '已开启自动修复' : '已关闭自动修复，分享失效后不会自动恢复'),
       onError: (e: any) => toast.error(e?.message || '操作失败'),
     },
   )
@@ -759,6 +772,7 @@ async function handleImportFile(ev: Event) {
               @edit="handleEdit"
               @delete="handleDeleteConfirm"
               @toggle-status="handleToggleStatus"
+              @toggle-auto-repair="handleToggleAutoRepair"
             />
           </div>
         </div>

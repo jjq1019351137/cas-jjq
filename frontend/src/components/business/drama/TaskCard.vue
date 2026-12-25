@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { TaskItem } from '@/types/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
-import { Play, Pencil, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera } from 'lucide-vue-next'
+import { Play, Pencil, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Wrench } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
@@ -16,6 +16,7 @@ const emit = defineEmits<{
   edit: [task: TaskItem]
   delete: [task: TaskItem]
   'toggle-status': [task: TaskItem]
+  'toggle-auto-repair': [task: TaskItem]
 }>()
 
 function truncate(str: string | undefined | null, len = 40) {
@@ -167,6 +168,15 @@ const syncCount = computed(() => (props.task.sync_task_uids || []).length)
 /** 今日是否会触发：优先用后端 would_run_today（含 TMDB 周几） */
 const isScheduledToday = computed(() => Boolean(props.task.would_run_today))
 
+/** 未写入时默认开启；仅显式 false 才关闭 */
+const autoRepairOn = computed(() => props.task.extra?.auto_repair_shareurl !== false)
+
+const autoRepairTitle = computed(() =>
+  autoRepairOn.value
+    ? '自动修复已开启，分享失效时会自动恢复'
+    : '自动修复已关闭，分享失效后不会自动恢复',
+)
+
 /** 链接全部失效 */
 const allLinksInvalid = computed(() => {
   if (String(props.task.shareurl_ban || '').trim()) return true
@@ -269,6 +279,16 @@ const footTone = computed<'danger' | 'today' | null>(() => {
       <div class="drama-card__actions">
         <button type="button" class="icon-action" title="运行一次" @click="emit('run-once', task)">
           <Play class="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          class="icon-action"
+          :class="{ 'icon-action--on': autoRepairOn }"
+          :title="autoRepairTitle"
+          :aria-pressed="autoRepairOn"
+          @click="emit('toggle-auto-repair', task)"
+        >
+          <Wrench class="h-3 w-3" />
         </button>
         <button
           type="button"

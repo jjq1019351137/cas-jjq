@@ -82,6 +82,11 @@ export async function setTaskStatus(taskId: number, enabled: boolean) {
   return data
 }
 
+export async function setTaskAutoRepair(taskId: number, enabled: boolean) {
+  const { data } = await http.patch<TaskItem>(`/tasks/${taskId}/auto-repair`, { enabled }, { headers: { 'X-Silent-Toast': '1' } })
+  return data
+}
+
 export async function runTask(taskId: number) {
   const { data } = await http.post<TaskExecutionItem>(`/tasks/${taskId}/run`)
   return data

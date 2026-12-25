@@ -66,6 +66,10 @@ class TaskStatusIn(BaseModel):
     enabled: bool
 
 
+class TaskAutoRepairIn(BaseModel):
+    enabled: bool
+
+
 class TaskShareUrlOut(BaseModel):
     url: str
     status: str = "unknown"
